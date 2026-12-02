@@ -1063,7 +1063,7 @@ def test_a_stale_legacy_file_beside_the_baseline_is_ignored_then_deleted(tree):
     assert not stale.exists()
 
 
-@pytest.mark.parametrize("removed_at", [math.nan, math.inf, True])
+@pytest.mark.parametrize("removed_at", [math.nan, math.inf, True, 10**400])
 def test_a_hold_with_a_removal_time_that_isnt_finite_is_damaged(tree, removed_at):
     found = tree("org")
     refresh(found.paths, read=found.read, now=1000.0)
@@ -1190,3 +1190,26 @@ def test_the_cache_is_deleted_before_the_commit_gone_or_not(tree):
     with pytest.raises(IndexUnavailable):
         refresh(found.paths, read=found.read)
     assert baseline_file(found).read_bytes() == written
+
+
+def test_a_reader_that_misses_the_legacy_files_reads_the_new_baseline(tree, monkeypatch):
+    # A reader without the lock finds no baseline.json, and the migrating writer commits
+    # it and deletes the legacy files before the reader gets to them.
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+    shutil.rmtree(found.root / "hq/mq/repos/engine")
+    refresh(found.paths, read=found.read, now=2000.0)
+    committed = baseline_file(found).read_bytes()
+    legacy_state(found)
+    files = index_module._Files(found.paths)
+    real = index_module._Files._legacy_holds
+
+    def migrated_meanwhile(self):
+        baseline_file(found).write_bytes(committed)
+        self.drop_legacy()
+        return real(self)
+
+    monkeypatch.setattr(index_module._Files, "_legacy_holds", migrated_meanwhile)
+    state = files.baseline()
+    assert state.holds["ex-engine-lead-427"].manager == "mq-pm"
+    assert state.published is not None

@@ -168,7 +168,10 @@ Hub plan `areas/agent-comms/plans/2026-11-15-u4c-name-records.md` at
 
 **2026-12-02 entry: a durable outbox for rebuild changes (GRO-71).** Hub
 plan `areas/agent-comms/plans/2026-11-25-gro-71-index-outbox.md` at
-`b087821`, accepted by kodhama-pm on 2026-11-25. A rebuild replaced its
+`b087821`, accepted by kodhama-pm on 2026-11-25 (GRO-71 comment
+`f3d2ce4c`). That acceptance also closed B13 only with a pin and sent two
+residuals into the build (a non-finite declaration, and OB2's missing cache),
+which the 2026-12-02 assignment (comment `25f64cc2`) carried. A rebuild replaced its
 baseline before it returned its changes, so a failed write after that, a
 caller that died, or one that ignored the result lost them for good. Two
 earlier lines are superseded, and stay above as written: "A rebuild only
@@ -186,18 +189,20 @@ leaves behind), and "Holds, then published names, are still written first"
   deleted, so a cache never outlives the baseline it was built from. A cache
   already gone is fine, and one that can't be deleted stops the rebuild
   before the commit. After it: snapshots, stale-snapshot removal, the new
-  cache, then the legacy files. A crash before the commit changes nothing; a
-  crash after it leaves the changes in the outbox, and the retry adds none
-  twice. A caller without the lock still writes nothing and reports nothing.
+  cache, then the legacy files. A process crash before the commit changes
+  nothing; one after it leaves the changes in the outbox, and the retry adds
+  none twice. A reader without the lock that finds no baseline, then misses a
+  legacy file, reads the baseline the migrating writer has committed. A caller without the lock still writes nothing and reports nothing.
 - **The outbox (OB4, OB7).** `{"next", "acked", "entries"}`, each entry
   `{"seq", "at", "change"}`, one per change in the order `refresh` returns
-  them. A seq is never reused. At most `OUTBOX_LIMIT` (1000) entries are
+  them. A seq is never reused while `baseline.json` survives (see the known
+  limits). At most `OUTBOX_LIMIT` (1000) entries are
   kept; past it the oldest drop, and `lost` says how many.
 - **The drain (OB5, OB6).** `index.pending(paths)` reads without the lock.
   `index.ack(paths, through)` drops entries up to `through` under the rebuild
   lock, returns False without the lock, does nothing at or below `acked`,
   and raises `ValueError` past the last seq. Delivery is at least once, so a
-  consumer keys on `seq`. The outbox has one drainer: if U5 and U6 both need
+  consumer keys on `seq`, and on `at` as well across a lost baseline (below). The outbox has one drainer: if U5 and U6 both need
   the changes, it fans them out. `Refresh.changes` is unchanged.
 - **Format and migration (OB8).** `BASELINE_FORMAT = 2`; `FORMAT = 1` stays
   for the cache and snapshots. With no `baseline.json`, the legacy files are
@@ -209,18 +214,29 @@ leaves behind), and "Holds, then published names, are still written first"
 - **No non-finite numbers (OB9, N3).** A hold's removal time and an entry's
   time must be finite numbers, not bools, and seqs are ints. Every write
   refuses a non-finite number before the replace, as `IndexUnavailable`.
-- **A cluster whose declaration holds a non-finite number fails on its own.**
-  Whether the real helper can emit one is not confirmed: it isn't released,
-  and TOML and `json.loads` both allow one. Failed in `_problem`, that cluster
-  falls back to its snapshot or comes back unknown, so one declaration can't
-  fail every write. A check in `mycelium.clusters` would fail the whole
+- **A cluster whose declaration holds a non-finite number fails, as a
+  hand-edited one does,** instead of failing every write (the residual
+  kodhama-pm sent into the build). Whether the real helper can emit one is
+  not confirmed: it isn't released, and TOML and `json.loads` both allow one.
+  Failed in `_problem`, that cluster falls back to its snapshot or comes back
+  unknown, and the clusters below it are stale through it, as below any
+  failing cluster. A check in `mycelium.clusters` would fail the whole
   helper answer instead.
 - **B07–B09 and B13 are closed** by the outbox, as kodhama-pm ruled on
   2026-11-25: a write that fails after the commit, a caller that dies before
   it reads the changes, a retry that returns none, and a race winner that
   dies before it reports. Each is pinned in `tests/test_index.py`.
 
-Known limits: an older build run after this one finds no `holds.json`, so
-holds are lost and snapshots stand in for the names; the index is unreleased,
-so only dev machines are exposed. A lost `baseline.json` restarts seqs at 1,
-so a consumer keys on `(seq, at)` or resets its cursor when `next` falls.
+Known limits:
+
+- An older build run after this one finds no `holds.json`, so holds are lost
+  and snapshots stand in for the names. The index is unreleased, so only dev
+  machines are exposed.
+- A lost `baseline.json` restarts seqs at 1, so a consumer keys on
+  `(seq, at)` or resets its cursor when `next` falls. An ack from before the
+  loss can then drop new entries, since `ack` checks only the current `next`.
+- Holds, names and the outbox share one file: a damaged `baseline.json`
+  stops every refresh, and deleting it to recover loses all three.
+- The ordering holds against a process crash. Files are replaced without an
+  fsync, as before this change, so after a power loss what survives depends
+  on the file system.

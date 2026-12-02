@@ -693,7 +693,12 @@ class _Files:
         without one, or lose changes no consumer has read."""
         text = self._bytes(self.baseline_file)
         if text is None:
-            return Baseline(self._legacy_holds(), self._legacy_published(), Outbox())
+            legacy = Baseline(self._legacy_holds(), self._legacy_published(), Outbox())
+            # A writer that migrates commits baseline.json before it deletes the legacy
+            # files, so a legacy file missed here means the baseline is there now.
+            text = self._bytes(self.baseline_file)
+            if text is None:
+                return legacy
         try:
             data = json.loads(text)
             if data["format"] != BASELINE_FORMAT:
@@ -773,7 +778,7 @@ class _Files:
         entries in one replace; snapshots are written and the unwanted ones
         removed, only once the commit holds their names; the cache is written;
         and the legacy files go. A crash before the commit changes nothing, and
-        one after it leaves the changes in the outbox."""
+        one after it leaves the changes in the outbox (a process crash: no fsync)."""
         for folder in (self.state, self.snapshot_dir, self.cache.parent):
             _make_dirs(folder)
             if not os.access(folder, os.W_OK | os.X_OK):
@@ -850,7 +855,10 @@ def _is_int(value: Any) -> bool:
 
 def _is_finite(value: Any) -> bool:
     """A number mycelium can write: not a bool, NaN or an infinity (N3, OB9)."""
-    return _is_number(value) and math.isfinite(value)
+    try:
+        return _is_number(value) and math.isfinite(value)
+    except OverflowError:  # an int too large for a float
+        return False
 
 
 def _is_snapshot(data: Any) -> bool:
