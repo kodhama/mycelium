@@ -38,7 +38,7 @@ the store creates it, even to read**: its folders, its file and its schema.
 
 | folder | default | holds |
 | --- | --- | --- |
-| state | `$XDG_STATE_HOME/kodhama/mycelium` | bindings, hold records, the index's last-good snapshots and published names, cursors over the clusters' audit logs |
+| state | `$XDG_STATE_HOME/kodhama/mycelium` | bindings, hold records, the index's last-good snapshots, published names and outbox of rebuild changes, cursors over the clusters' audit logs |
 | data | `$XDG_DATA_HOME/kodhama/mycelium` | the message store (`store.sqlite3`): mailboxes and questions |
 | cache | `$XDG_CACHE_HOME/kodhama/mycelium` | the index built from the clusters; safe to delete |
 | clusters | `$XDG_STATE_HOME/kodhama/clusters` | the registry of clusters, shared with the other kodhama tools |
@@ -82,8 +82,9 @@ decision, and rebuilds the index when any cluster's revision changes.
 - **A checkout whose folder is gone puts its names on hold** for 7 days, with
   their last-known manager, whether or not that manager was ever known.
 - **The index in the cache can be deleted at any time.** The last-good
-  snapshots, published names and hold records it can't rebuild live in state.
-  Damaged hold or published-name records, or a state or cache folder that
+  snapshots, published names, hold records and the outbox of rebuild changes
+  (`index.pending`, `index.ack`) it can't rebuild live in state. Damaged hold,
+  published-name or outbox records, or a state or cache folder that
   can't be read or written, stop the index with an error, never an empty list.
 
 ## Who is calling

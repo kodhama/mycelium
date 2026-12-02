@@ -14,7 +14,13 @@ not lose lives in state (R28):
   its last-known manager and its own fields, so a name leaves into a hold
   whether or not its manager was ever known, a cluster that fails keeps every
   name it had even with no last good entry, and a cache wipe reports nothing
-  as added.
+  as added;
+- **the outbox**: every change a rebuild made, kept until a consumer acks it
+  (`pending`, `ack`), so a change survives a failed write after the commit, a
+  caller that dies, and one that ignores what `refresh` returns (GRO-71).
+
+The holds, the published names and the outbox are one file, `baseline.json`,
+replaced whole, so they commit together or not at all.
 
 A validation failure never makes a name gone; a registered home that is gone,
 or holds no cluster.toml, does.
@@ -23,12 +29,13 @@ or holds no cluster.toml, does.
 import fcntl
 import hashlib
 import json
+import math
 import os
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +47,11 @@ HOLD_SECONDS = 7 * 24 * 60 * 60
 # How long a caller waits for another process's rebuild before building in
 # memory: a hook must finish within its harness's timeout.
 LOCK_WAIT_SECONDS = 1.0
-FORMAT = 1  # of the cache, snapshot and hold files
+FORMAT = 1  # of the cache and snapshot files, and of the legacy hold and published files
+BASELINE_FORMAT = 2  # of baseline.json: holds, published names and the outbox
+# The outbox drops its oldest entries past this, and says how many in `lost`.
+OUTBOX_LIMIT = 1000
+CHANGE_KINDS = ("added", "held", "manager")
 
 HAND_EDITED = (
     "cluster.toml was edited by hand: its revision doesn't match its content."
@@ -49,8 +60,8 @@ HAND_EDITED = (
 
 
 class IndexUnavailable(Exception):
-    """The index's own files can't be used: damaged hold or published-name
-    records, a folder that can't be made or written, or a symlink where
+    """The index's own files can't be used: damaged hold, published-name or
+    outbox records, a folder that can't be made or written, or a symlink where
     mycelium's state or cache folder should be."""
 
 
@@ -83,8 +94,10 @@ class Hold:
             data["manager"],
             data["told"],
         )
-        if not isinstance(name, str) or not isinstance(removed_at, int | float):
-            raise ValueError("a hold needs a name and a removal time")
+        if not isinstance(name, str):
+            raise ValueError("a hold needs a name")
+        if not _is_finite(removed_at):
+            raise ValueError(f"the hold on {name} has a removal time that isn't a finite number")
         if manager is not None and not isinstance(manager, str):
             raise ValueError(f"the hold on {name} has a manager that isn't a name")
         if not isinstance(told, list) or not all(isinstance(item, str) for item in told):
@@ -105,6 +118,81 @@ class Change:
     """False when the old manager wasn't known: None then means unknown, not "none" (R23)."""
     new_known: bool = True
     """The same, for the new manager."""
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> "Change":
+        kind, name, old, new = data["kind"], data["name"], data["old"], data["new"]
+        old_known, new_known = data["old_known"], data["new_known"]
+        if kind not in CHANGE_KINDS or not isinstance(name, str):
+            raise ValueError(f"a change of kind {kind!r} for {name!r}")
+        if any(value is not None and not isinstance(value, str) for value in (old, new)):
+            raise ValueError(f"the change for {name} has a manager that isn't a name")
+        if not isinstance(old_known, bool) or not isinstance(new_known, bool):
+            raise ValueError(f"the change for {name} has no known flags")
+        return cls(kind, name, old, new, old_known, new_known)
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One change in the outbox: `seq` is never reused, and `at` is its rebuild's time."""
+
+    seq: int
+    at: float
+    change: Change
+
+    def to_json(self) -> dict[str, Any]:
+        return {"seq": self.seq, "at": self.at, "change": asdict(self.change)}
+
+
+@dataclass(frozen=True)
+class Outbox:
+    """The changes no consumer has acked yet, oldest first (GRO-71, OB4).
+
+    `next` is the seq the next change takes, and `acked` the last seq acked."""
+
+    entries: tuple[Entry, ...] = ()
+    next: int = 1
+    acked: int = 0
+
+    @property
+    def lost(self) -> int:
+        """How many changes past `acked` were dropped at the limit, unread."""
+        first = self.entries[0].seq if self.entries else self.next
+        return first - self.acked - 1
+
+    def to_json(self) -> dict[str, Any]:
+        entries = [entry.to_json() for entry in self.entries]
+        return {"next": self.next, "acked": self.acked, "entries": entries}
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> "Outbox":
+        following, acked, listed = data["next"], data["acked"], data["entries"]
+        if not (_is_int(following) and _is_int(acked) and 0 <= acked < following):
+            raise ValueError(f"the outbox header is out of range: {following!r}, {acked!r}")
+        if not isinstance(listed, list):
+            raise ValueError("the outbox entries aren't a list")
+        entries, last = [], acked
+        for item in listed:
+            seq, at = item["seq"], item["at"]
+            # Entries are one run, ending at next - 1: only the oldest drop (OB7).
+            if not _is_int(seq) or not last < seq < following or (entries and seq != last + 1):
+                raise ValueError(f"outbox seq {seq!r} is out of order")
+            if not _is_finite(at):
+                raise ValueError(f"outbox seq {seq} has a time that isn't a finite number")
+            entries.append(Entry(seq, float(at), Change.from_json(item["change"])))
+            last = seq
+        if entries and last != following - 1:
+            raise ValueError(f"the outbox ends at seq {last}, not {following - 1}")
+        return cls(tuple(entries), following, acked)
+
+    def appended(self, changes: list[Change], at: float) -> "Outbox":
+        """With `changes` added at seqs from `next`, keeping at most OUTBOX_LIMIT entries."""
+        if not changes:
+            return self
+        added = tuple(Entry(self.next + i, at, change) for i, change in enumerate(changes))
+        # A limit of 0 keeps nothing, which a [-0:] slice would get wrong.
+        kept = (self.entries + added)[-OUTBOX_LIMIT:] if OUTBOX_LIMIT > 0 else ()
+        return Outbox(kept, self.next + len(changes), self.acked)
 
 
 class Index:
@@ -142,6 +230,18 @@ class Index:
     def errors(self) -> dict[str, tuple[str, ...]]:
         """Validation failures, by cluster home."""
         return dict(self._errors)
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """What `baseline.json` holds: what a rebuild diffs against, and its outbox."""
+
+    holds: dict[str, Hold]
+    published: "Published | None"
+    """None before any rebuild published names: the snapshots stand in (B16)."""
+    outbox: Outbox
+    read_at: float | None = None
+    """When the helper answer the last commit was built from was read."""
 
 
 @dataclass(frozen=True)
@@ -184,6 +284,47 @@ def refresh(
         return _rebuild(files, records, key, now, read_at, write=held)
 
 
+def pending(paths: Paths) -> Outbox:
+    """The changes rebuilds made that no consumer has acked, read without the lock.
+
+    Delivery is at least once: a consumer that dies before it acks reads the same
+    entries again, so it keys what it does on `seq`. Raises IndexUnavailable."""
+    return _Files(paths).baseline().outbox
+
+
+def ack(paths: Paths, through: int, lock_wait: float = LOCK_WAIT_SECONDS) -> bool:
+    """Drop the outbox's entries up to and including seq `through`.
+
+    Acking at or below what is already acked does nothing and returns True. It
+    returns False, changing nothing, when the rebuild lock isn't taken within
+    `lock_wait`. Raises ValueError past the last seq given out, and
+    IndexUnavailable when the index's state can't be used."""
+    files = _Files(paths)
+    if not _acks(files.baseline().outbox, through):
+        return True
+    with files.locked(lock_wait) as held:
+        if not held:
+            return False
+        state = files.baseline()  # a rebuild may have run since the first read
+        if not _acks(state.outbox, through):
+            return True
+        entries = tuple(entry for entry in state.outbox.entries if entry.seq > through)
+        outbox = Outbox(entries, state.outbox.next, through)
+        try:
+            files.commit(replace(state, outbox=outbox))
+            files.drop_legacy()
+        except OSError as error:
+            raise IndexUnavailable(f"the index can't be written: {error}") from None
+    return True
+
+
+def _acks(outbox: Outbox, through: int) -> bool:
+    """Whether acking `through` changes `outbox`; raises ValueError past its last seq."""
+    if not _is_int(through) or through > outbox.next - 1:
+        raise ValueError(f"seq {through!r} was never given out (the last is {outbox.next - 1})")
+    return through > outbox.acked
+
+
 def _distinct(records: list[clusters.ClusterRecord]) -> list[clusters.ClusterRecord]:
     """One record per cluster: a home registered under two paths counts once."""
     seen: set[str] = set()
@@ -216,7 +357,20 @@ def _problem(record: clusters.ClusterRecord) -> str | None:
         return record.reason or "cluster.toml can't be read"
     if record.stored_revision != record.revision:
         return HAND_EDITED
+    if record.declaration is not None and _holds_non_finite(record.declaration):
+        # Written to a snapshot it would fail every write (OB9): fail this cluster alone.
+        return "cluster.toml declares a number that isn't finite (nan or inf)"
     return None
+
+
+def _holds_non_finite(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Mapping):
+        return any(_holds_non_finite(item) for item in value.values())
+    if isinstance(value, list | tuple):
+        return any(_holds_non_finite(item) for item in value)
+    return False
 
 
 def _rebuild(
@@ -228,8 +382,14 @@ def _rebuild(
     write: bool,
 ) -> Refresh:
     snapshots = files.snapshots()
-    held_before = files.holds()
-    published_before = files.published()
+    state = files.baseline()
+    if state.read_at is not None and read_at < state.read_at <= time.time():
+        # Built from an answer older than the committed one, whose cache may be lost:
+        # never write it over the baseline (OB2's cache deletion made this reachable).
+        # A stamp in the future means the clock was set back, so it orders nothing.
+        write = False
+    held_before = state.holds
+    published_before = state.published
     holds = dict(held_before)
     present = [
         (os.path.realpath(record.home), record) for record in records if record.status != "missing"
@@ -297,18 +457,9 @@ def _rebuild(
     errors = {home: tuple(reasons) for home, reasons in failing.items()}
     if not write:
         return Refresh(Index(slices, errors, holds), True, ())
-    files.write(
-        kept,
-        snapshots,
-        holds,
-        held_before,
-        published,
-        published_before,
-        key,
-        read_at,
-        slices,
-        errors,
-    )
+    outbox = state.outbox.appended(changes, now)
+    baseline = Baseline(holds, published, outbox, read_at)
+    files.write(kept, snapshots, baseline, state, key, read_at, slices, errors)
     return Refresh(Index(slices, errors, holds), True, tuple(changes))
 
 
@@ -468,6 +619,8 @@ class _Files:
         self.cache = paths.cache / "index.json"
         self.state = paths.state / "index"
         self.snapshot_dir = self.state / "last-good"
+        self.baseline_file = self.state / "baseline.json"
+        # Written before GRO-71, and read only while no baseline.json exists (OB8).
         self.holds_file = self.state / "holds.json"
         self.published_file = self.state / "published.json"
         self.lock_file = self.state / "lock"
@@ -475,7 +628,13 @@ class _Files:
     def has_state(self) -> bool:
         try:
             return any(
-                path.exists() for path in (self.holds_file, self.published_file, self.snapshot_dir)
+                path.exists()
+                for path in (
+                    self.baseline_file,
+                    self.holds_file,
+                    self.published_file,
+                    self.snapshot_dir,
+                )
             )
         except OSError as error:
             raise IndexUnavailable(f"{self.state} can't be read: {error}") from None
@@ -507,8 +666,8 @@ class _Files:
             errors = {home: tuple(reasons) for home, reasons in data["errors"].items()}
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
-        self.published()  # damaged, it is reported, as on a rebuild
-        return Index(slices, errors, self.holds())
+        # Damaged, the baseline is reported, as on a rebuild.
+        return Index(slices, errors, self.baseline().holds)
 
     def snapshots(self) -> dict[str, dict[str, Any]]:
         found = {}
@@ -537,92 +696,112 @@ class _Files:
                 found[data["home"]] = data
         return found
 
-    def holds(self) -> dict[str, Hold]:
-        """The hold records. A damaged file is reported, never read as "no holds"."""
+    def baseline(self) -> Baseline:
+        """The holds, the published names and the outbox. A damaged file is
+        reported, never read as empty: that would drop holds, let names leave
+        without one, or lose changes no consumer has read."""
+        text = self._bytes(self.baseline_file)
+        if text is None:
+            legacy = Baseline(self._legacy_holds(), self._legacy_published(), Outbox())
+            # A writer that migrates commits baseline.json before it deletes the legacy
+            # files, so a legacy file missed here means the baseline is there now.
+            text = self._bytes(self.baseline_file)
+            if text is None:
+                return legacy
         try:
-            text = self.holds_file.read_bytes()  # json decodes it, or calls it damaged
+            data = json.loads(text)
+            if data["format"] != BASELINE_FORMAT:
+                raise ValueError(f"format {data['format']!r}")
+            read_at = data.get("read_at")  # None in a baseline written before it was kept
+            if read_at is not None and not _is_finite(read_at):
+                raise ValueError(f"read_at {read_at!r}")
+            return Baseline(
+                _holds_from(data["holds"]),
+                _names_from(data["names"]),
+                Outbox.from_json(data["outbox"]),
+                read_at,
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise IndexUnavailable(
+                f"{self.baseline_file} is damaged ({error!r}); mycelium won't guess who is"
+                " on hold, who left or what changed"
+            ) from None
+
+    def commit(self, baseline: Baseline) -> None:
+        """Replace baseline.json whole: its holds, names and outbox commit together (OB1)."""
+        holds = baseline.holds
+        data = {
+            "format": BASELINE_FORMAT,
+            "holds": [holds[name].to_json() for name in sorted(holds)],
+            "names": baseline.published or {},
+            "outbox": baseline.outbox.to_json(),
+            "read_at": baseline.read_at,
+        }
+        _write(self.baseline_file, data)
+
+    def drop_legacy(self) -> None:
+        """Delete the pre-GRO-71 files once baseline.json is committed (OB8)."""
+        for path in (self.holds_file, self.published_file):
+            with suppress(FileNotFoundError):
+                path.unlink()
+
+    def _bytes(self, path: Path) -> bytes | None:
+        try:
+            return path.read_bytes()  # json decodes it, or calls it damaged
         except FileNotFoundError:
-            return {}
+            return None
         except OSError as error:
-            raise IndexUnavailable(f"{self.holds_file} can't be read: {error}") from None
+            raise IndexUnavailable(f"{path} can't be read: {error}") from None
+
+    def _legacy_holds(self) -> dict[str, Hold]:
+        text = self._bytes(self.holds_file)
+        if text is None:
+            return {}
         try:
             data = json.loads(text)
             if data["format"] != FORMAT:
                 raise ValueError(f"format {data['format']!r}")
-            return {item["name"]: Hold.from_json(item) for item in data["holds"]}
+            return _holds_from(data["holds"])
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise IndexUnavailable(
                 f"{self.holds_file} is damaged ({error!r}); mycelium won't guess who is on hold"
             ) from None
 
-    def published(self) -> Published | None:
-        """The names the last rebuild published, or None before any was written.
-        A damaged file is reported: read as empty, it would let names leave
-        without a hold."""
-        try:
-            text = self.published_file.read_bytes()  # json decodes it, or calls it damaged
-        except FileNotFoundError:
+    def _legacy_published(self) -> Published | None:
+        text = self._bytes(self.published_file)
+        if text is None:
             return None
-        except OSError as error:
-            raise IndexUnavailable(f"{self.published_file} can't be read: {error}") from None
         try:
             data = json.loads(text)
             if data["format"] != FORMAT:
                 raise ValueError(f"format {data['format']!r}")
-            names = data["names"]
-            for name, entry in names.items():
-                manager, known = entry["manager"], entry["known"]
-                if not isinstance(known, bool):
-                    raise ValueError(f"the entry for {name!r} has no known flag")
-                if manager is not None and not isinstance(manager, str):
-                    raise ValueError(f"{name} has a manager that isn't a name")
-                agent = entry["agent"]
-                if not all(
-                    isinstance(agent[field], str) for field in AGENT_FIELDS if field != "role"
-                ):
-                    raise ValueError(f"the entry for {name!r} has fields that aren't text")
-                if agent["role"] is not None and not isinstance(agent["role"], str):
-                    raise ValueError(f"the entry for {name!r} has a role that isn't text")
-            return {
-                name: {"manager": e["manager"], "known": e["known"], "agent": _agent(e["agent"])}
-                for name, e in names.items()
-            }
+            return _names_from(data["names"])
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise IndexUnavailable(
                 f"{self.published_file} is damaged ({error!r}); mycelium won't guess who left"
             ) from None
 
-    def write(
-        self,
-        kept,
-        before,
-        holds,
-        held_before,
-        published,
-        published_before,
-        key,
-        read_at,
-        slices,
-        errors,
-    ) -> None:
-        """Write what changed: `before`, `held_before` and `published_before` are
-        what the rebuild read.
+    def write(self, kept, before, baseline: Baseline, read: Baseline, key, read_at, slices, errors):
+        """Write what changed: `before` and `read` are the snapshots and the
+        baseline the rebuild read.
 
         Every folder is made and checked writable first, so a folder that can't
-        be written stops the rebuild before it changes anything. Then holds go
-        first, and the names published next: a name leaves the published list,
-        and its snapshot is removed, only once its hold is written, so a crash
-        in between can't lose the hold."""
+        be written stops the rebuild before it changes anything. Then, in order
+        (OB2): the cache is deleted, so it never outlives the baseline it was
+        built from; the baseline is committed, holds, names and new outbox
+        entries in one replace; snapshots are written and the unwanted ones
+        removed, only once the commit holds their names; the cache is written;
+        and the legacy files go. A crash before the commit changes nothing, and
+        one after it leaves the changes in the outbox (a process crash: no fsync)."""
         for folder in (self.state, self.snapshot_dir, self.cache.parent):
             _make_dirs(folder)
             if not os.access(folder, os.W_OK | os.X_OK):
                 raise IndexUnavailable(f"{folder} can't be written")
         try:
-            if holds != held_before or not self.holds_file.exists():
-                listed = [holds[name].to_json() for name in sorted(holds)]
-                _write(self.holds_file, {"format": FORMAT, "holds": listed})
-            if published != published_before or not self.published_file.exists():
-                _write(self.published_file, {"format": FORMAT, "names": published})
+            with suppress(FileNotFoundError):
+                self.cache.unlink()
+            if baseline != read or not self.baseline_file.exists():
+                self.commit(baseline)
             wanted = {_snapshot_name(home) for home in kept}
             for home, data in kept.items():
                 if before.get(home) != data:
@@ -640,8 +819,33 @@ class _Files:
                     "errors": {home: list(reasons) for home, reasons in errors.items()},
                 },
             )
+            self.drop_legacy()
         except OSError as error:
             raise IndexUnavailable(f"the index can't be written: {error}") from None
+
+
+def _holds_from(listed: Any) -> dict[str, Hold]:
+    if not isinstance(listed, list):
+        raise ValueError("the holds aren't a list")
+    return {item["name"]: Hold.from_json(item) for item in listed}
+
+
+def _names_from(names: Mapping[str, Any]) -> Published:
+    for name, entry in names.items():
+        manager, known = entry["manager"], entry["known"]
+        if not isinstance(known, bool):
+            raise ValueError(f"the entry for {name!r} has no known flag")
+        if manager is not None and not isinstance(manager, str):
+            raise ValueError(f"{name} has a manager that isn't a name")
+        agent = entry["agent"]
+        if not all(isinstance(agent[field], str) for field in AGENT_FIELDS if field != "role"):
+            raise ValueError(f"the entry for {name!r} has fields that aren't text")
+        if agent["role"] is not None and not isinstance(agent["role"], str):
+            raise ValueError(f"the entry for {name!r} has a role that isn't text")
+    return {
+        name: {"manager": e["manager"], "known": e["known"], "agent": _agent(e["agent"])}
+        for name, e in names.items()
+    }
 
 
 def _take(descriptor: int, deadline: float) -> bool:
@@ -657,6 +861,18 @@ def _take(descriptor: int, deadline: float) -> bool:
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite(value: Any) -> bool:
+    """A number mycelium can write: not a bool, NaN or an infinity (N3, OB9)."""
+    try:
+        return _is_number(value) and math.isfinite(value)
+    except OverflowError:  # an int too large for a float
+        return False
 
 
 def _is_snapshot(data: Any) -> bool:
@@ -686,16 +902,21 @@ def _load(path: Path) -> Any:
 
 
 def _write(path: Path, data: Any) -> None:
-    """Replace `path` whole: a reader sees the old file or the new one, never part."""
+    """Replace `path` whole: a reader sees the old file or the new one, never part.
+
+    A non-finite number fails before the replace, so mycelium never writes one
+    (OB9), and the failure is reported as IndexUnavailable."""
     _make_dirs(path.parent)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "w") as handle:
-            json.dump(data, handle, sort_keys=True)
+            json.dump(data, handle, sort_keys=True, allow_nan=False)
         os.replace(temporary, path)
-    except BaseException:
+    except BaseException as error:
         with suppress(OSError):
             os.unlink(temporary)
+        if isinstance(error, ValueError):
+            raise IndexUnavailable(f"{path} can't be written: {error}") from None
         raise
 
 
