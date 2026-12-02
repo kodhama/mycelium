@@ -193,10 +193,14 @@ leaves behind), and "Holds, then published names, are still written first"
   nothing; one after it leaves the changes in the outbox, and the retry adds
   none twice. A reader without the lock that finds no baseline, then misses a
   legacy file, reads the baseline the migrating writer has committed.
-- **An older answer never overwrites a newer commit.** The baseline records
-  when the helper answer it was built from was read (`read_at`). A rebuild
-  from an answer read earlier builds in memory and writes nothing, as a
-  caller without the lock does. Deleting the cache first made this needed: a
+- **A rebuild started before the last commit doesn't overwrite it.** The
+  baseline records when the reading of the helper answer it was built from
+  started (`read_at`). A rebuild whose reading started earlier builds in
+  memory and writes nothing, as a caller without the lock does. This orders
+  readings by when they started, by the wall clock: a reading that started
+  later but saw the files first can still commit the older view, until the
+  next refresh corrects it. A stored stamp in the future, left by a clock
+  set back, is ignored, so it can't block commits. Deleting the cache first made this needed: a
   winner that commits and dies before its new cache would otherwise let a
   waiter holding an older answer undo the commit and append a spurious
   reverse change. A caller without the lock still writes nothing and reports nothing.

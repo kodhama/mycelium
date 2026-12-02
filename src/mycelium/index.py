@@ -383,9 +383,10 @@ def _rebuild(
 ) -> Refresh:
     snapshots = files.snapshots()
     state = files.baseline()
-    if state.read_at is not None and read_at < state.read_at:
+    if state.read_at is not None and read_at < state.read_at <= time.time():
         # Built from an answer older than the committed one, whose cache may be lost:
         # never write it over the baseline (OB2's cache deletion made this reachable).
+        # A stamp in the future means the clock was set back, so it orders nothing.
         write = False
     held_before = state.holds
     published_before = state.published
@@ -711,7 +712,7 @@ class _Files:
             data = json.loads(text)
             if data["format"] != BASELINE_FORMAT:
                 raise ValueError(f"format {data['format']!r}")
-            read_at = data["read_at"]
+            read_at = data.get("read_at")  # None in a baseline written before it was kept
             if read_at is not None and not _is_finite(read_at):
                 raise ValueError(f"read_at {read_at!r}")
             return Baseline(

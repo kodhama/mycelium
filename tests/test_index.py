@@ -1275,3 +1275,34 @@ def test_an_ack_rereads_the_baseline_under_the_lock(tree, monkeypatch):
     monkeypatch.setattr(index_module._Files, "locked", a_rebuild_commits_first)
     assert index_module.ack(found.paths, 5)
     assert changes_of(found) == [Change("manager", "t-qa", old="t-dev", new="t-lead")]
+
+
+def test_a_read_at_left_in_the_future_by_a_clock_step_never_blocks_a_commit(tree):
+    # The clock ran fast at the last commit and was then set back; the cache is gone.
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+    rewrite_baseline(found, lambda data: data.update(read_at=time.time() + 365 * 24 * 3600))
+    shutil.rmtree(found.paths.cache)
+    shutil.rmtree(found.root / "hq/mq/repos/engine")
+    refresh(found.paths, read=found.read, now=2000.0)
+    assert Change("held", "ex-engine-lead-427", old="mq-pm") in changes_of(found)
+    assert json.loads(baseline_file(found).read_text())["read_at"] < time.time()
+
+
+@pytest.mark.parametrize("read_at", ["missing", math.nan, True, "soon"])
+def test_a_missing_read_at_is_none_and_a_damaged_one_is_reported(tree, read_at):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+
+    def damage(data):
+        if read_at == "missing":
+            del data["read_at"]
+        else:
+            data["read_at"] = read_at
+
+    rewrite_baseline(found, damage)
+    if read_at == "missing":
+        assert refresh(found.paths, read=found.read).index.names()
+    else:
+        with pytest.raises(IndexUnavailable, match="baseline.json"):
+            refresh(found.paths, read=found.read)
