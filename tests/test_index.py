@@ -1,6 +1,8 @@
 """The index's revision check, cache, last-good entries and holds (hub plan U14)."""
 
 import fcntl
+import json
+import math
 import os
 import shutil
 import subprocess
@@ -20,6 +22,21 @@ FAKE = Path(__file__).parent / "fake_cluster_helper.py"
 
 def slices(index):
     return {name: index.slice(name) for name in index.names()}
+
+
+def baseline_file(found):
+    return found.paths.state / "index" / "baseline.json"
+
+
+def rewrite_baseline(found, change):
+    """Edit baseline.json as data: `change` takes the parsed file and edits it in place."""
+    data = json.loads(baseline_file(found).read_text())
+    change(data)
+    baseline_file(found).write_text(json.dumps(data))
+
+
+def pending(found):
+    return index_module.pending(found.paths)
 
 
 def test_unchanged_revisions_read_the_cache_without_rebuilding(tree):
@@ -209,7 +226,7 @@ def test_no_clusters_and_no_state_writes_nothing(tree):
 def test_the_index_files_are_owner_only(tree):
     found = tree("org")
     refresh(found.paths, read=found.read)
-    for path in [found.paths.cache / "index.json", found.paths.state / "index" / "holds.json"]:
+    for path in [found.paths.cache / "index.json", baseline_file(found)]:
         assert path.stat().st_mode & 0o777 == 0o600
     assert (found.paths.state / "index").stat().st_mode & 0o777 == 0o700
 
@@ -221,6 +238,7 @@ def test_a_held_rebuild_lock_never_makes_a_caller_wait_past_its_bound(tree):
     refresh(found.paths, read=found.read)
     found.edit("hq/mq/repos/engine", 'run = "running"', 'run = "parked"')
     cache = (found.paths.cache / "index.json").read_text()
+    queued = pending(found)
     descriptor = os.open(found.paths.state / "index" / "lock", os.O_RDWR)
     fcntl.flock(descriptor, fcntl.LOCK_EX)
     try:
@@ -233,6 +251,7 @@ def test_a_held_rebuild_lock_never_makes_a_caller_wait_past_its_bound(tree):
     assert result.index.run("ex-engine-lead-427") == "parked"
     assert result.changes == ()  # the holder of the lock reports them
     assert (found.paths.cache / "index.json").read_text() == cache
+    assert pending(found) == queued  # T14: nothing appended without the lock
 
 
 def test_a_hand_edit_with_no_last_good_entry_doesnt_fail_the_clusters_around_it(tree):
@@ -266,7 +285,7 @@ def test_a_crash_while_writing_never_loses_a_hold(tree, monkeypatch):
     real = index_module._write
 
     def crash_on_holds(path, data):
-        if path.name == "holds.json":
+        if path.name == "baseline.json":
             raise OSError("killed")
         real(path, data)
 
@@ -320,8 +339,8 @@ def test_a_snapshot_that_is_gone_when_read_is_skipped(tree):
 def test_damaged_hold_records_are_reported_never_dropped(tree):
     found = tree("org")
     refresh(found.paths, read=found.read)
-    (found.paths.state / "index" / "holds.json").write_text('{"format": 1, "holds": [{}]}')
-    with pytest.raises(IndexUnavailable, match="holds.json"):
+    rewrite_baseline(found, lambda data: data.update(holds=[{}]))
+    with pytest.raises(IndexUnavailable, match="baseline.json"):
         refresh(found.paths, read=found.read)
 
 
@@ -460,7 +479,7 @@ def test_an_unwritable_state_folder_is_reported_and_nothing_is_written(tree):
 def test_an_unwritable_cache_folder_is_reported_before_state_changes(tree):
     found = tree("org")
     refresh(found.paths, read=found.read)
-    holds = (found.paths.state / "index" / "holds.json").read_bytes()
+    holds = baseline_file(found).read_bytes()
     shutil.rmtree(found.root / "hq/mq/repos/engine")
     found.paths.cache.chmod(0o500)
     try:
@@ -468,7 +487,7 @@ def test_an_unwritable_cache_folder_is_reported_before_state_changes(tree):
             refresh(found.paths, read=found.read)
     finally:
         found.paths.cache.chmod(0o700)
-    assert (found.paths.state / "index" / "holds.json").read_bytes() == holds
+    assert baseline_file(found).read_bytes() == holds
 
 
 @pytest.mark.parametrize("key", ["cwd", "reports_at", "exclude"])
@@ -562,8 +581,7 @@ def test_a_swept_hold_doesnt_come_back_from_a_frozen_snapshot(tree):
     found.toml("hq/mq").write_text(text[:start] + text[text.index("[[link]]", start) :])
     seal(found, "hq/mq")
     assert refresh(found.paths, read=found.read, now=2000.0).index.hold("mq-roadmap-assistant")
-    holds = found.paths.state / "index" / "holds.json"
-    holds.write_text('{"format": 1, "holds": []}')  # what sweep does once the hold ends
+    rewrite_baseline(found, lambda data: data.update(holds=[]))  # what sweep does at the end
     found.edit("hq/mq/repos/engine", 'mission = "ex-engine-lead work"', 'mission = "y"')
     later = refresh(found.paths, read=found.read, now=900000.0)
     assert later.index.hold("mq-roadmap-assistant") is None
@@ -779,10 +797,12 @@ def test_a_fallback_lists_each_reason_once(tmp_path):
     assert all(len(set(reasons)) == len(reasons) for reasons in errors.values())
 
 
-@pytest.mark.parametrize("name", ["holds.json", "published.json"])
+@pytest.mark.parametrize("name", ["baseline.json", "holds.json", "published.json"])
 def test_a_state_file_that_isnt_text_is_reported_as_damaged(tree, name):
     found = tree("org")
     refresh(found.paths, read=found.read)
+    if name != "baseline.json":  # a legacy file is read only when there is no baseline
+        baseline_file(found).unlink()
     (found.paths.state / "index" / name).write_bytes(b"\xff\xfe not utf-8")
     (found.paths.cache / "index.json").unlink()
     with pytest.raises(IndexUnavailable, match="damaged"):
@@ -836,21 +856,342 @@ def test_a_stale_slice_with_no_manager_reads_as_unknown(tree):
 def test_damaged_published_names_are_reported_on_a_cache_hit(tree):
     found = tree("org")
     refresh(found.paths, read=found.read)
-    (found.paths.state / "index" / "published.json").write_text('{"format": 1, "names": []}')
-    with pytest.raises(IndexUnavailable, match="published.json"):
+    rewrite_baseline(found, lambda data: data.update(names=[]))
+    with pytest.raises(IndexUnavailable, match="baseline.json"):
         refresh(found.paths, read=found.read)
 
 
 def test_a_missing_published_list_with_snapshots_reports_no_snapshot_name_as_added(tree):
-    # B16, ruled in U4c (docs/decisions/org-index.md): with published.json missing, the
+    # B16, ruled in U4c (docs/decisions/org-index.md): with the published names missing, the
     # last-good snapshots stand in for it, so names in unchanged snapshots are not added.
     found = tree("org")
     first = refresh(found.paths, read=found.read)
     assert any((found.paths.state / "index" / "last-good").iterdir())
-    (found.paths.state / "index" / "published.json").unlink()
+    baseline_file(found).unlink()
     found.edit("hq/mq/repos/engine", 'run = "running"', 'run = "parked"')
     again = refresh(found.paths, read=found.read)
     assert again.rebuilt
     assert [change for change in again.changes if change.kind == "added"] == []
     assert set(again.index.names()) == set(first.index.names())
-    assert (found.paths.state / "index" / "published.json").exists()
+    assert baseline_file(found).exists()
+
+
+# GRO-71: a durable outbox of rebuild changes (hub plan 2026-11-25-gro-71-index-outbox.md).
+
+TEAM_NAMES = {"root-lead", "t-dev", "t-docs", "t-lead", "t-qa"}
+
+
+def failing_write(monkeypatch, fails):
+    """Make `_write` raise for every path `fails` picks, as a crash would."""
+    real = index_module._write
+
+    def write(path, data):
+        if fails(path):
+            raise OSError("killed")
+        real(path, data)
+
+    monkeypatch.setattr(index_module, "_write", write)
+    return real
+
+
+def the_commit(path):
+    return path.name in ("baseline.json", "published.json")
+
+
+def changes_of(found):
+    return [entry.change for entry in pending(found).entries]
+
+
+def test_b14_a_name_that_left_is_reported_after_a_failed_commit(tree, monkeypatch):
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+    shutil.rmtree(found.root / "hq/mq/repos/engine")
+    real = failing_write(monkeypatch, the_commit)
+    with pytest.raises(IndexUnavailable, match="killed"):
+        refresh(found.paths, read=found.read, now=2000.0)
+    monkeypatch.setattr(index_module, "_write", real)
+    retry = refresh(found.paths, read=found.read, now=3000.0)
+    held = Change("held", "ex-engine-lead-427", old="mq-pm")
+    assert held in retry.changes
+    assert changes_of(found).count(held) == 1
+
+
+def test_b15_a_held_name_back_unknown_keeps_its_manager_after_a_failed_commit(tree, monkeypatch):
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+    saved = found.root.parent / "saved"
+    shutil.move(found.root / "hq/mq/repos/engine", saved)
+    refresh(found.paths, read=found.read, now=2000.0)  # held under mq-pm
+    shutil.move(saved, found.root / "hq/mq/repos/engine")
+    found.edit("hq/mq/repos/engine", 'mission = "ex-engine-lead work"', 'mission = "x"', seal=False)
+    real = failing_write(monkeypatch, the_commit)
+    with pytest.raises(IndexUnavailable, match="killed"):
+        refresh(found.paths, read=found.read, now=3000.0)
+    monkeypatch.setattr(index_module, "_write", real)
+    retry = refresh(found.paths, read=found.read, now=4000.0)
+    added = Change("added", "ex-engine-lead-427", new="mq-pm")
+    assert added in retry.changes
+    assert added in changes_of(found)
+
+
+@pytest.mark.parametrize("where", ["snapshot", "cache"])
+def test_b07_b09_a_write_after_the_commit_fails_and_the_changes_wait(tree, monkeypatch, where):
+    # T3 (a snapshot) and T4 (the cache): the commit holds the changes, and the retry adds none.
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    first = pending(found)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    cache = found.paths.cache / "index.json"
+    real = failing_write(
+        monkeypatch,
+        lambda path: path.parent.name == "last-good" if where == "snapshot" else path == cache,
+    )
+    with pytest.raises(IndexUnavailable, match="killed"):
+        refresh(found.paths, read=found.read)
+    monkeypatch.setattr(index_module, "_write", real)
+    moved = Change("manager", "t-qa", old="t-dev", new="t-lead")
+    assert changes_of(found)[len(first.entries) :] == [moved]
+    retry = refresh(found.paths, read=found.read)
+    assert retry.changes == ()  # B09: the change is in the outbox, not lost
+    assert changes_of(found)[len(first.entries) :] == [moved]
+
+
+def test_b08_changes_a_caller_ignores_stay_in_the_outbox(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)  # the caller drops Refresh.changes
+    queued = pending(found)
+    assert {change.name for change in changes_of(found)} == TEAM_NAMES
+    assert not refresh(found.paths, read=found.read).rebuilt
+    shutil.rmtree(found.paths.cache)
+    assert refresh(found.paths, read=found.read).rebuilt
+    assert pending(found) == queued
+
+
+def test_a_crash_before_the_drain_gives_back_the_same_entries(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read, now=1000.0)
+    before = pending(found)
+    shutil.rmtree(found.paths.cache)  # a new process, nothing acked
+    refresh(found.paths, read=found.read, now=2000.0)
+    after = pending(found)
+    assert [(entry.seq, entry.at, entry.change) for entry in after.entries] == [
+        (entry.seq, entry.at, entry.change) for entry in before.entries
+    ]
+    assert [entry.seq for entry in after.entries] == [1, 2, 3, 4, 5]
+
+
+def test_draining_twice_loses_nothing_and_seqs_only_grow(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    assert pending(found) == pending(found)
+    assert index_module.ack(found.paths, 3)
+    written = baseline_file(found).read_bytes()
+    assert index_module.ack(found.paths, 3)  # a no-op that writes nothing
+    assert index_module.ack(found.paths, 1)
+    assert baseline_file(found).read_bytes() == written
+    assert [entry.seq for entry in pending(found).entries] == [4, 5]
+    assert pending(found).lost == 0
+    original = found.toml("hq/team").read_text()
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read)
+    assert [entry.seq for entry in pending(found).entries] == [4, 5, 6]
+    with pytest.raises(ValueError):
+        index_module.ack(found.paths, 7)
+    assert index_module.ack(found.paths, 6)
+    assert pending(found).entries == ()
+    found.toml("hq/team").write_text(original)  # sealed as it was
+    refresh(found.paths, read=found.read)
+    assert [entry.seq for entry in pending(found).entries] == [7]  # never reused
+
+
+def test_an_ack_that_cant_take_the_lock_changes_nothing(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    written = baseline_file(found).read_bytes()
+    descriptor = os.open(found.paths.state / "index" / "lock", os.O_RDWR)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    try:
+        assert index_module.ack(found.paths, 2, lock_wait=0.1) is False
+    finally:
+        os.close(descriptor)
+    assert baseline_file(found).read_bytes() == written
+
+
+def test_the_outbox_drops_its_oldest_past_the_limit_and_says_so(tree, monkeypatch):
+    monkeypatch.setattr(index_module, "OUTBOX_LIMIT", 3)
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    queued = pending(found)
+    assert [entry.seq for entry in queued.entries] == [3, 4, 5]
+    assert queued.lost == 2
+
+
+def legacy_state(found):
+    """Turn the state into what a build before GRO-71 wrote: holds.json and published.json."""
+    data = json.loads(baseline_file(found).read_text())
+    folder = found.paths.state / "index"
+    (folder / "holds.json").write_text(json.dumps({"format": 1, "holds": data["holds"]}))
+    (folder / "published.json").write_text(json.dumps({"format": 1, "names": data["names"]}))
+    baseline_file(found).unlink()
+    shutil.rmtree(found.paths.cache)
+    return folder
+
+
+def test_legacy_state_is_read_then_replaced_by_the_baseline(tree, monkeypatch):
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+    shutil.rmtree(found.root / "hq/mq/repos/engine")
+    refresh(found.paths, read=found.read, now=2000.0)
+    folder = legacy_state(found)
+    legacy = {name: (folder / name).read_bytes() for name in ("holds.json", "published.json")}
+    real = failing_write(monkeypatch, lambda path: path.name == "baseline.json")
+    with pytest.raises(IndexUnavailable, match="killed"):
+        refresh(found.paths, read=found.read, now=3000.0)
+    assert {name: (folder / name).read_bytes() for name in legacy} == legacy
+    monkeypatch.setattr(index_module, "_write", real)
+    result = refresh(found.paths, read=found.read, now=3000.0)
+    assert result.index.hold("ex-engine-lead-427").manager == "mq-pm"
+    assert result.changes == ()
+    assert baseline_file(found).exists()
+    assert not any((folder / name).exists() for name in legacy)
+
+
+def test_a_stale_legacy_file_beside_the_baseline_is_ignored_then_deleted(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    stale = found.paths.state / "index" / "holds.json"
+    ghost = {"name": "ghost", "removed_at": 1.0, "manager": None, "told": []}
+    stale.write_text(json.dumps({"format": 1, "holds": [ghost]}))
+    assert refresh(found.paths, read=found.read).index.hold("ghost") is None
+    shutil.rmtree(found.paths.cache)
+    assert refresh(found.paths, read=found.read).index.hold("ghost") is None
+    assert not stale.exists()
+
+
+@pytest.mark.parametrize("removed_at", [math.nan, math.inf, True])
+def test_a_hold_with_a_removal_time_that_isnt_finite_is_damaged(tree, removed_at):
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+    shutil.rmtree(found.root / "hq/mq/repos/engine")
+    refresh(found.paths, read=found.read, now=2000.0)
+
+    def damage(data):
+        data["holds"][0]["removed_at"] = removed_at
+
+    rewrite_baseline(found, damage)
+    with pytest.raises(IndexUnavailable, match="ex-engine-lead-427"):
+        refresh(found.paths, read=found.read)  # a cache hit
+
+
+def _damage_entry(data):
+    data["outbox"]["entries"][0]["change"]["kind"] = "gone"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        _damage_entry,
+        lambda data: data["outbox"]["entries"][0].update(at=math.nan),
+        lambda data: data.update(format=3),
+    ],
+)
+def test_a_damaged_outbox_or_an_unknown_format_is_reported_on_a_cache_hit(tree, damage):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    rewrite_baseline(found, damage)
+    with pytest.raises(IndexUnavailable, match="baseline.json"):
+        refresh(found.paths, read=found.read)
+    with pytest.raises(IndexUnavailable, match="baseline.json"):
+        pending(found)
+
+
+def test_a_failed_cache_write_never_leaves_a_stale_cache_behind(tree, monkeypatch):
+    # T15 (review P1): a cache hit matches on the key alone, so a cache older than the
+    # commit would hide the change back to its key.
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+    saved = found.root.parent / "saved"
+    shutil.move(found.root / "hq/mq/repos/engine", saved)
+    cache = found.paths.cache / "index.json"
+    real = failing_write(monkeypatch, lambda path: path == cache)
+    with pytest.raises(IndexUnavailable, match="killed"):
+        refresh(found.paths, read=found.read, now=2000.0)
+    monkeypatch.setattr(index_module, "_write", real)
+    shutil.move(saved, found.root / "hq/mq/repos/engine")  # back to the earlier key
+    back = refresh(found.paths, read=found.read, now=3000.0)
+    assert back.rebuilt
+    changes = changes_of(found)
+    assert Change("held", "ex-engine-lead-427", old="mq-pm") in changes
+    assert changes[-1] == Change("added", "ex-engine-lead-427", new="mq-pm")
+
+
+def test_the_outbox_header_starts_clean_and_damage_to_it_is_reported(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    queued = pending(found)
+    assert (queued.next, queued.acked, queued.lost) == (6, 0, 0)
+    assert [entry.seq for entry in queued.entries] == [1, 2, 3, 4, 5]
+    original = baseline_file(found).read_text()
+
+    def swap(data):
+        entries = data["outbox"]["entries"]
+        entries[0], entries[1] = entries[1], entries[0]
+
+    for damage in (
+        lambda data: data["outbox"].update(next=0),
+        lambda data: data["outbox"].update(acked=6),
+        lambda data: data["outbox"].update(next=True),
+        lambda data: data["outbox"]["entries"][0].update(seq=6),
+        swap,
+    ):
+        baseline_file(found).write_text(original)
+        rewrite_baseline(found, damage)
+        with pytest.raises(IndexUnavailable, match="baseline.json"):
+            pending(found)
+
+
+def test_b13_a_race_winner_that_dies_leaves_its_changes_in_the_outbox(tree):
+    found = tree("internal-reports")
+
+    def read_while_another_process_wins():
+        records = found.read()
+        refresh(found.paths, read=found.read)  # the winner commits, then dies unreported
+        return records
+
+    loser = refresh(found.paths, read=read_while_another_process_wins)
+    assert loser.changes == ()
+    names = [change.name for change in changes_of(found)]
+    assert sorted(names) == sorted(TEAM_NAMES)
+
+
+def test_a_non_finite_number_in_a_declaration_fails_only_its_own_cluster(tmp_path):
+    paths, (a, b) = _plain(tmp_path, "a", "b")
+    good_a, good_b = _agents(("a-lead", "@maintainer")), _agents(("b-lead", "@maintainer"))
+    refresh(paths, read=_records((a, good_a), (b, good_b)))
+    nan_a = {**good_a, "extra": math.nan}
+    index = refresh(paths, read=_records((a, nan_a), (b, good_b))).index
+    assert list(index.errors()) == [a]
+    assert "finite" in index.errors()[a][0]
+    assert index.slice("a-lead").stale is not None and index.slice("a-lead").known
+    assert index.slice("b-lead").stale is None
+    for path in [*paths.state.rglob("*.json"), *paths.cache.rglob("*.json")]:
+        assert "NaN" not in path.read_text()
+
+
+def test_the_cache_is_deleted_before_the_commit_gone_or_not(tree):
+    # OB2: a cache already gone is fine; one that can't be deleted stops the commit.
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    cache = found.paths.cache / "index.json"
+    cache.unlink()
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read)
+    assert changes_of(found)[-1] == Change("manager", "t-qa", old="t-dev", new="t-lead")
+    written = baseline_file(found).read_bytes()
+    cache.unlink()
+    cache.mkdir()  # can't be unlinked
+    (cache / "keep").write_text("")
+    found.edit("hq/team", 'manager = "t-lead"', 'manager = "t-dev"')
+    with pytest.raises(IndexUnavailable):
+        refresh(found.paths, read=found.read)
+    assert baseline_file(found).read_bytes() == written
