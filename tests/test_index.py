@@ -282,14 +282,7 @@ def test_a_crash_while_writing_never_loses_a_hold(tree, monkeypatch):
     found = tree("org")
     refresh(found.paths, read=found.read)
     shutil.rmtree(found.root / "hq/mq/repos/engine")
-    real = index_module._write
-
-    def crash_on_holds(path, data):
-        if path.name == "baseline.json":
-            raise OSError("killed")
-        real(path, data)
-
-    monkeypatch.setattr(index_module, "_write", crash_on_holds)
+    real = failing_write(monkeypatch, lambda path: path.name == "baseline.json")
     with pytest.raises(IndexUnavailable, match="killed"):
         refresh(found.paths, read=found.read)
     monkeypatch.setattr(index_module, "_write", real)
@@ -895,6 +888,8 @@ def failing_write(monkeypatch, fails):
 
 
 def the_commit(path):
+    # published.json too, so the B14 and B15 tests fail for their own reason on the
+    # code before GRO-71, which wrote the hold and the names as two files.
     return path.name in ("baseline.json", "published.json")
 
 
@@ -1106,7 +1101,7 @@ def test_a_damaged_outbox_or_an_unknown_format_is_reported_on_a_cache_hit(tree, 
 
 
 def test_a_failed_cache_write_never_leaves_a_stale_cache_behind(tree, monkeypatch):
-    # T15 (review P1): a cache hit matches on the key alone, so a cache older than the
+    # A cache hit matches on the key alone, so a cache older than the
     # commit would hide the change back to its key.
     found = tree("org")
     refresh(found.paths, read=found.read, now=1000.0)

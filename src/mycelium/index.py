@@ -184,7 +184,10 @@ class Outbox:
 
     def appended(self, changes: list[Change], at: float) -> "Outbox":
         """With `changes` added at seqs from `next`, keeping at most OUTBOX_LIMIT entries."""
+        if not changes:
+            return self
         added = tuple(Entry(self.next + i, at, change) for i, change in enumerate(changes))
+        # A limit of 0 keeps nothing, which a [-0:] slice would get wrong.
         kept = (self.entries + added)[-OUTBOX_LIMIT:] if OUTBOX_LIMIT > 0 else ()
         return Outbox(kept, self.next + len(changes), self.acked)
 
@@ -303,7 +306,7 @@ def ack(paths: Paths, through: int, lock_wait: float = LOCK_WAIT_SECONDS) -> boo
         entries = tuple(entry for entry in state.outbox.entries if entry.seq > through)
         outbox = Outbox(entries, state.outbox.next, through)
         try:
-            files.commit(state.holds, state.published or {}, outbox)
+            files.commit(replace(state, outbox=outbox))
             files.drop_legacy()
         except OSError as error:
             raise IndexUnavailable(f"the index can't be written: {error}") from None
@@ -706,11 +709,16 @@ class _Files:
                 " on hold, who left or what changed"
             ) from None
 
-    def commit(self, holds: Mapping[str, Hold], published: "Published", outbox: Outbox) -> None:
+    def commit(self, baseline: Baseline) -> None:
         """Replace baseline.json whole: its holds, names and outbox commit together (OB1)."""
-        listed = [holds[name].to_json() for name in sorted(holds)]
-        data = {"format": BASELINE_FORMAT, "holds": listed, "names": published}
-        _write(self.baseline_file, {**data, "outbox": outbox.to_json()})
+        holds = baseline.holds
+        data = {
+            "format": BASELINE_FORMAT,
+            "holds": [holds[name].to_json() for name in sorted(holds)],
+            "names": baseline.published or {},
+            "outbox": baseline.outbox.to_json(),
+        }
+        _write(self.baseline_file, data)
 
     def drop_legacy(self) -> None:
         """Delete the pre-GRO-71 files once baseline.json is committed (OB8)."""
@@ -740,7 +748,7 @@ class _Files:
                 f"{self.holds_file} is damaged ({error!r}); mycelium won't guess who is on hold"
             ) from None
 
-    def _legacy_published(self) -> "Published | None":
+    def _legacy_published(self) -> Published | None:
         text = self._bytes(self.published_file)
         if text is None:
             return None
@@ -774,7 +782,7 @@ class _Files:
             with suppress(FileNotFoundError):
                 self.cache.unlink()
             if baseline != read or not self.baseline_file.exists():
-                self.commit(baseline.holds, baseline.published or {}, baseline.outbox)
+                self.commit(baseline)
             wanted = {_snapshot_name(home) for home in kept}
             for home, data in kept.items():
                 if before.get(home) != data:
@@ -803,7 +811,7 @@ def _holds_from(listed: Any) -> dict[str, Hold]:
     return {item["name"]: Hold.from_json(item) for item in listed}
 
 
-def _names_from(names: Mapping[str, Any]) -> "Published":
+def _names_from(names: Mapping[str, Any]) -> Published:
     for name, entry in names.items():
         manager, known = entry["manager"], entry["known"]
         if not isinstance(known, bool):
