@@ -38,7 +38,7 @@ the store creates it, even to read**: its folders, its file and its schema.
 
 | folder | default | holds |
 | --- | --- | --- |
-| state | `$XDG_STATE_HOME/kodhama/mycelium` | bindings, hold records, the index's last-good snapshots and published names, cursors over the clusters' audit logs |
+| state | `$XDG_STATE_HOME/kodhama/mycelium` | bindings, hold records, the index's last-good snapshots, published names and outbox of rebuild changes, cursors over the clusters' audit logs |
 | data | `$XDG_DATA_HOME/kodhama/mycelium` | the message store (`store.sqlite3`): mailboxes and questions |
 | cache | `$XDG_CACHE_HOME/kodhama/mycelium` | the index built from the clusters; safe to delete |
 | clusters | `$XDG_STATE_HOME/kodhama/clusters` | the registry of clusters, shared with the other kodhama tools |

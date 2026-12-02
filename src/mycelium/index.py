@@ -60,8 +60,8 @@ HAND_EDITED = (
 
 
 class IndexUnavailable(Exception):
-    """The index's own files can't be used: damaged hold or published-name
-    records, a folder that can't be made or written, or a symlink where
+    """The index's own files can't be used: damaged hold, published-name or
+    outbox records, a folder that can't be made or written, or a symlink where
     mycelium's state or cache folder should be."""
 
 

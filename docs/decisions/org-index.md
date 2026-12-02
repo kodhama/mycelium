@@ -165,3 +165,62 @@ Hub plan `areas/agent-comms/plans/2026-11-15-u4c-name-records.md` at
 - Pinned by
   `test_a_missing_published_list_with_snapshots_reports_no_snapshot_name_as_added`
   (`tests/test_index.py`).
+
+**2026-12-02 entry: a durable outbox for rebuild changes (GRO-71).** Hub
+plan `areas/agent-comms/plans/2026-11-25-gro-71-index-outbox.md` at
+`b087821`, accepted by kodhama-pm on 2026-11-25. A rebuild replaced its
+baseline before it returned its changes, so a failed write after that, a
+caller that died, or one that ignored the result lost them for good. Two
+earlier lines are superseded, and stay above as written: "A rebuild only
+returns its changes" (the 2026-11-01 decision on what a cluster's state
+leaves behind), and "Holds, then published names, are still written first"
+(the 2026-11-01 entry on the lead's review).
+
+- **One file, one commit (OB1).** `state/index/baseline.json` replaces
+  `holds.json` and `published.json`: `{"format": 2, "holds", "names",
+  "outbox"}`, replaced whole. Holds, published names and new outbox entries
+  commit together or not at all. This also closes B14 (a name held, then a
+  failed published write: the retry no longer reports it held) and B15 (a
+  hold's manager lost the same way).
+- **The order around the commit (OB2, OB3).** Before it, the cache is
+  deleted, so a cache never outlives the baseline it was built from. A cache
+  already gone is fine, and one that can't be deleted stops the rebuild
+  before the commit. After it: snapshots, stale-snapshot removal, the new
+  cache, then the legacy files. A crash before the commit changes nothing; a
+  crash after it leaves the changes in the outbox, and the retry adds none
+  twice. A caller without the lock still writes nothing and reports nothing.
+- **The outbox (OB4, OB7).** `{"next", "acked", "entries"}`, each entry
+  `{"seq", "at", "change"}`, one per change in the order `refresh` returns
+  them. A seq is never reused. At most `OUTBOX_LIMIT` (1000) entries are
+  kept; past it the oldest drop, and `lost` says how many.
+- **The drain (OB5, OB6).** `index.pending(paths)` reads without the lock.
+  `index.ack(paths, through)` drops entries up to `through` under the rebuild
+  lock, returns False without the lock, does nothing at or below `acked`,
+  and raises `ValueError` past the last seq. Delivery is at least once, so a
+  consumer keys on `seq`. The outbox has one drainer: if U5 and U6 both need
+  the changes, it fans them out. `Refresh.changes` is unchanged.
+- **Format and migration (OB8).** `BASELINE_FORMAT = 2`; `FORMAT = 1` stays
+  for the cache and snapshots. With no `baseline.json`, the legacy files are
+  read through their old checks, and deleted at the next commit. A legacy
+  file beside a baseline is ignored. B16 holds: no baseline and no legacy
+  published list still means the snapshots stand in. An unknown format, a
+  damaged section or a bad outbox entry raises `IndexUnavailable`, on a cache
+  hit too.
+- **No non-finite numbers (OB9, N3).** A hold's removal time and an entry's
+  time must be finite numbers, not bools, and seqs are ints. Every write
+  refuses a non-finite number before the replace, as `IndexUnavailable`.
+- **A cluster whose declaration holds a non-finite number fails on its own.**
+  Whether the real helper can emit one is not confirmed: it isn't released,
+  and TOML and `json.loads` both allow one. Failed in `_problem`, that cluster
+  falls back to its snapshot or comes back unknown, so one declaration can't
+  fail every write. A check in `mycelium.clusters` would fail the whole
+  helper answer instead.
+- **B07–B09 and B13 are closed** by the outbox, as kodhama-pm ruled on
+  2026-11-25: a write that fails after the commit, a caller that dies before
+  it reads the changes, a retry that returns none, and a race winner that
+  dies before it reports. Each is pinned in `tests/test_index.py`.
+
+Known limits: an older build run after this one finds no `holds.json`, so
+holds are lost and snapshots stand in for the names; the index is unreleased,
+so only dev machines are exposed. A lost `baseline.json` restarts seqs at 1,
+so a consumer keys on `(seq, at)` or resets its cursor when `next` falls.
