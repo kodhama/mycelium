@@ -898,6 +898,7 @@ def changes_of(found):
 
 
 def test_b14_a_name_that_left_is_reported_after_a_failed_commit(tree, monkeypatch):
+    # Also pins B06: a write that fails before the commit, then a retry that recovers it.
     found = tree("org")
     refresh(found.paths, read=found.read, now=1000.0)
     shutil.rmtree(found.root / "hq/mq/repos/engine")
@@ -1137,6 +1138,8 @@ def test_the_outbox_header_starts_clean_and_damage_to_it_is_reported(tree):
         lambda data: data["outbox"].update(acked=6),
         lambda data: data["outbox"].update(next=True),
         lambda data: data["outbox"]["entries"][0].update(seq=6),
+        lambda data: data["outbox"]["entries"].pop(2),  # a hole in the middle
+        lambda data: data["outbox"]["entries"].pop(),  # the last seq given out is missing
         swap,
     ):
         baseline_file(found).write_text(original)
@@ -1163,7 +1166,7 @@ def test_a_non_finite_number_in_a_declaration_fails_only_its_own_cluster(tmp_pat
     paths, (a, b) = _plain(tmp_path, "a", "b")
     good_a, good_b = _agents(("a-lead", "@maintainer")), _agents(("b-lead", "@maintainer"))
     refresh(paths, read=_records((a, good_a), (b, good_b)))
-    nan_a = {**good_a, "extra": math.nan}
+    nan_a = {**good_a, "extra": [{"deep": [1.0, math.nan]}]}
     index = refresh(paths, read=_records((a, nan_a), (b, good_b))).index
     assert list(index.errors()) == [a]
     assert "finite" in index.errors()[a][0]
@@ -1213,3 +1216,62 @@ def test_a_reader_that_misses_the_legacy_files_reads_the_new_baseline(tree, monk
     state = files.baseline()
     assert state.holds["ex-engine-lead-427"].manager == "mq-pm"
     assert state.published is not None
+
+
+def test_b10_a_waiter_reuses_the_winners_rebuild_and_reports_nothing_twice(tree, monkeypatch):
+    found = tree("internal-reports")
+    real = index_module._Files.locked
+    winner = []
+
+    def another_process_wins_first(self, wait):
+        if not winner:  # between the waiter's cache check and its lock
+            winner.append(None)
+            winner[0] = refresh(found.paths, read=found.read)
+        return real(self, wait)
+
+    monkeypatch.setattr(index_module._Files, "locked", another_process_wins_first)
+    waiter = refresh(found.paths, read=found.read)
+    assert {change.name for change in winner[0].changes} == TEAM_NAMES
+    assert not waiter.rebuilt and waiter.changes == ()
+    assert sorted(change.name for change in changes_of(found)) == sorted(TEAM_NAMES)
+
+
+def test_an_older_answer_never_undoes_a_commit_whose_cache_was_lost(tree, monkeypatch):
+    # The winner commits, then dies before writing the cache; a waiter that read the
+    # helper before it must not rebuild the old org over the committed baseline.
+    found = tree("org")
+    refresh(found.paths, read=found.read, now=1000.0)
+
+    def read_then_lose_to_a_winner_that_dies():
+        old = found.read()
+        shutil.rmtree(found.root / "hq/mq/repos/engine")
+        real = failing_write(monkeypatch, lambda path: path.name == "index.json")
+        with pytest.raises(IndexUnavailable, match="killed"):
+            refresh(found.paths, read=found.read, now=2000.0)
+        monkeypatch.setattr(index_module, "_write", real)
+        return old
+
+    late = refresh(found.paths, read=read_then_lose_to_a_winner_that_dies, now=3000.0)
+    assert late.changes == ()
+    kinds = [change.kind for change in changes_of(found) if change.name == "ex-engine-lead-427"]
+    assert kinds == ["added", "held"]  # no spurious "added" back
+    assert refresh(found.paths, read=found.read).index.hold("ex-engine-lead-427") is not None
+
+
+def test_an_ack_rereads_the_baseline_under_the_lock(tree, monkeypatch):
+    # A rebuild that commits between ack's first read and its lock must not be undone.
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    real = index_module._Files.locked
+    rebuilt = []
+
+    def a_rebuild_commits_first(self, wait):
+        if not rebuilt:
+            rebuilt.append(True)
+            found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+            refresh(found.paths, read=found.read)
+        return real(self, wait)
+
+    monkeypatch.setattr(index_module._Files, "locked", a_rebuild_commits_first)
+    assert index_module.ack(found.paths, 5)
+    assert changes_of(found) == [Change("manager", "t-qa", old="t-dev", new="t-lead")]

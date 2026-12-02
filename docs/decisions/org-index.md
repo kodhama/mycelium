@@ -181,7 +181,7 @@ leaves behind), and "Holds, then published names, are still written first"
 
 - **One file, one commit (OB1).** `state/index/baseline.json` replaces
   `holds.json` and `published.json`: `{"format": 2, "holds", "names",
-  "outbox"}`, replaced whole. Holds, published names and new outbox entries
+  "outbox", "read_at"}`, replaced whole. Holds, published names and new outbox entries
   commit together or not at all. This also closes B14 (a name held, then a
   failed published write: the retry no longer reports it held) and B15 (a
   hold's manager lost the same way).
@@ -192,10 +192,18 @@ leaves behind), and "Holds, then published names, are still written first"
   cache, then the legacy files. A process crash before the commit changes
   nothing; one after it leaves the changes in the outbox, and the retry adds
   none twice. A reader without the lock that finds no baseline, then misses a
-  legacy file, reads the baseline the migrating writer has committed. A caller without the lock still writes nothing and reports nothing.
+  legacy file, reads the baseline the migrating writer has committed.
+- **An older answer never overwrites a newer commit.** The baseline records
+  when the helper answer it was built from was read (`read_at`). A rebuild
+  from an answer read earlier builds in memory and writes nothing, as a
+  caller without the lock does. Deleting the cache first made this needed: a
+  winner that commits and dies before its new cache would otherwise let a
+  waiter holding an older answer undo the commit and append a spurious
+  reverse change. A caller without the lock still writes nothing and reports nothing.
 - **The outbox (OB4, OB7).** `{"next", "acked", "entries"}`, each entry
   `{"seq", "at", "change"}`, one per change in the order `refresh` returns
-  them. A seq is never reused while `baseline.json` survives (see the known
+  them. The entries are one run that ends at `next - 1`, so a hole is
+  reported as damage, not read as `lost == 0`. A seq is never reused while `baseline.json` survives (see the known
   limits). At most `OUTBOX_LIMIT` (1000) entries are
   kept; past it the oldest drop, and `lost` says how many.
 - **The drain (OB5, OB6).** `index.pending(paths)` reads without the lock.
@@ -225,7 +233,10 @@ leaves behind), and "Holds, then published names, are still written first"
 - **B07–B09 and B13 are closed** by the outbox, as kodhama-pm ruled on
   2026-11-25: a write that fails after the commit, a caller that dies before
   it reads the changes, a retry that returns none, and a race winner that
-  dies before it reports. Each is pinned in `tests/test_index.py`.
+  dies before it reports. Each is pinned in `tests/test_index.py`, and so
+  are B06 (a write that fails before the commit, then a retry) and B10 (a
+  waiter that reuses the winner's rebuild and reports nothing twice), which
+  the U4c plan left unpinned for this story.
 
 Known limits:
 

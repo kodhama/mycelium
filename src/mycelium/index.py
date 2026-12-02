@@ -174,12 +174,15 @@ class Outbox:
         entries, last = [], acked
         for item in listed:
             seq, at = item["seq"], item["at"]
-            if not _is_int(seq) or not last < seq < following:
+            # Entries are one run, ending at next - 1: only the oldest drop (OB7).
+            if not _is_int(seq) or not last < seq < following or (entries and seq != last + 1):
                 raise ValueError(f"outbox seq {seq!r} is out of order")
             if not _is_finite(at):
                 raise ValueError(f"outbox seq {seq} has a time that isn't a finite number")
             entries.append(Entry(seq, float(at), Change.from_json(item["change"])))
             last = seq
+        if entries and last != following - 1:
+            raise ValueError(f"the outbox ends at seq {last}, not {following - 1}")
         return cls(tuple(entries), following, acked)
 
     def appended(self, changes: list[Change], at: float) -> "Outbox":
@@ -237,6 +240,8 @@ class Baseline:
     published: "Published | None"
     """None before any rebuild published names: the snapshots stand in (B16)."""
     outbox: Outbox
+    read_at: float | None = None
+    """When the helper answer the last commit was built from was read."""
 
 
 @dataclass(frozen=True)
@@ -378,6 +383,10 @@ def _rebuild(
 ) -> Refresh:
     snapshots = files.snapshots()
     state = files.baseline()
+    if state.read_at is not None and read_at < state.read_at:
+        # Built from an answer older than the committed one, whose cache may be lost:
+        # never write it over the baseline (OB2's cache deletion made this reachable).
+        write = False
     held_before = state.holds
     published_before = state.published
     holds = dict(held_before)
@@ -448,9 +457,8 @@ def _rebuild(
     if not write:
         return Refresh(Index(slices, errors, holds), True, ())
     outbox = state.outbox.appended(changes, now)
-    files.write(
-        kept, snapshots, Baseline(holds, published, outbox), state, key, read_at, slices, errors
-    )
+    baseline = Baseline(holds, published, outbox, read_at)
+    files.write(kept, snapshots, baseline, state, key, read_at, slices, errors)
     return Refresh(Index(slices, errors, holds), True, tuple(changes))
 
 
@@ -703,10 +711,14 @@ class _Files:
             data = json.loads(text)
             if data["format"] != BASELINE_FORMAT:
                 raise ValueError(f"format {data['format']!r}")
+            read_at = data["read_at"]
+            if read_at is not None and not _is_finite(read_at):
+                raise ValueError(f"read_at {read_at!r}")
             return Baseline(
                 _holds_from(data["holds"]),
                 _names_from(data["names"]),
                 Outbox.from_json(data["outbox"]),
+                read_at,
             )
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise IndexUnavailable(
@@ -722,6 +734,7 @@ class _Files:
             "holds": [holds[name].to_json() for name in sorted(holds)],
             "names": baseline.published or {},
             "outbox": baseline.outbox.to_json(),
+            "read_at": baseline.read_at,
         }
         _write(self.baseline_file, data)
 
