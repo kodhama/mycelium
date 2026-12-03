@@ -2549,7 +2549,7 @@ _SCHEMA_3 = (
 )
 
 
-def test_a_version_three_bindings_file_opens_as_version_four_with_every_table_recreated(
+def test_a_version_three_bindings_file_opens_at_the_current_version_with_every_table_recreated(
     tmp_path,
 ):
     # KC7: U4's bump resets every bindings table of the version before.
@@ -2567,10 +2567,9 @@ def test_a_version_three_bindings_file_opens_as_version_four_with_every_table_re
         }
         assert tables == {"bindings", "names", "sightings", "origins"}
         assert "seen_holds" not in _columns(store._db, "bindings")
-        assert store._db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert store._db.execute("PRAGMA user_version").fetchone() == (bindings.SCHEMA_VERSION,)
     finally:
         store.close()
-    assert bindings.SCHEMA_VERSION == 4
 
 
 def test_a_locked_bind_reads_each_claim_once(world):
@@ -2752,3 +2751,107 @@ def test_a_resume_back_after_a_detour_to_another_process_is_current(world, lease
     assert back.binding.nonce == ("n1" if lease_kind == "live_claim" else None)
     assert [old.session_id for old in back.superseded] == ["s-c"]
     assert _record(world).holder == ("claude", "s-a")
+
+
+def test_a_resume_back_whose_row_was_pruned_is_still_the_resume_back(world):
+    # R3: the fact lives on the sighting, which hub U5 never prunes, so A21's /resume
+    # back is judged the same once A's superseded row is gone.
+    a, c = claude(P, "s-a"), claude(P, "s-c")
+    world.bind(a)
+    world.bind(c, source="clear")
+    world.store._db.execute("DELETE FROM bindings WHERE session_id = 's-a'")
+    back = world.bind(a, source="resume")
+    assert (back.binding.state, back.binding.generation) == ("current", 3)
+    assert [old.session_id for old in back.superseded] == ["s-c"]
+
+
+def _successor(world, session, name=N):
+    return world.store._db.execute(
+        "SELECT successor_harness, successor_session FROM sightings"
+        " WHERE name = ? AND harness = 'claude' AND session_id = ?",
+        (name, session),
+    ).fetchone()
+
+
+def test_the_successor_is_recorded_when_the_name_is_taken_and_cleared_when_won_back(world):
+    # KTD3, KTD4: C's /clear in P takes N from A, so A's sighting names C. A's /resume
+    # back takes N from C: C's sighting names A, and A's, whose epoch is set, names none.
+    a, c = claude(P, "s-a"), claude(P, "s-c")
+    world.bind(a)
+    world.bind(c, source="clear")
+    assert _successor(world, "s-a") == ("claude", "s-c")
+    assert world.bind(a, source="resume").binding.state == "current"
+    assert _successor(world, "s-c") == ("claude", "s-a")
+    assert _successor(world, "s-a") == (None, None)
+
+
+def test_a_predecessor_kept_out_of_the_name_is_not_the_resume_back(world):
+    # Lead ruling on GRO-82 (a): A, kept out of N and unbound in P, is superseded there
+    # when T's /clear takes N. N was not taken from A, so A's /resume back stays out.
+    kept_out(world)
+    assert world.bind(claude(P, "s-t"), source="clear").binding.state == "current"
+    assert world.resolve(A).state == "superseded"
+    back = world.bind(A, source="resume").binding
+    assert (back.state, back.reason) == ("unbound", bindings.HELD_SINCE.format(name=N))
+    assert _record(world).holder == ("claude", "s-t")
+
+
+def test_a_predecessor_only_provisional_for_the_name_is_not_the_resume_back(world):
+    # Lead ruling on GRO-82 (a): A went provisional for N in P under a pending claim
+    # while B held N; once the claim expired, T's /clear in P took N and superseded A.
+    # A never held N, so its /resume back in P stays out.
+    world.bind(B)
+    world.claim(nonce="n2")
+    assert world.bind(A).binding.state == "provisional"
+    world.claim(nonce="n2", expires="2026-01-01T00:00:00.000Z")
+    assert world.bind(claude(P, "s-t"), source="clear").binding.state == "current"
+    assert world.resolve(A).state == "superseded"
+    back = world.bind(A, source="resume").binding
+    assert (back.state, back.reason) == ("unbound", bindings.HELD_SINCE.format(name=N))
+    assert _record(world).holder == ("claude", "s-t")
+
+
+_SCHEMA_4 = (
+    """CREATE TABLE bindings (harness TEXT NOT NULL, session_id TEXT NOT NULL, name TEXT,
+    pid INTEGER, evidence TEXT NOT NULL, boot TEXT NOT NULL, generation INTEGER,
+    state TEXT NOT NULL, reason TEXT, bound_at REAL NOT NULL, last_seen REAL NOT NULL,
+    PRIMARY KEY (harness, session_id))""",
+    """CREATE TABLE names (name TEXT PRIMARY KEY, declared INTEGER NOT NULL,
+    generation INTEGER NOT NULL, epoch INTEGER NOT NULL, held_boot TEXT, bound_seen REAL,
+    first_bound_at REAL NOT NULL, holder_harness TEXT, holder_session TEXT, nonce TEXT,
+    lease_pid INTEGER)""",
+    """CREATE TABLE sightings (name TEXT NOT NULL, harness TEXT NOT NULL,
+    session_id TEXT NOT NULL, boot TEXT NOT NULL, epoch INTEGER,
+    PRIMARY KEY (name, harness, session_id))""",
+    """CREATE TABLE origins (harness TEXT NOT NULL, session_id TEXT NOT NULL,
+    origin TEXT NOT NULL, PRIMARY KEY (harness, session_id))""",
+    "INSERT INTO bindings VALUES ('claude', 's-a', 'ogham-worker', 1001, 'walk', 'boot-now',"
+    " 3, 'superseded', NULL, 0, 0)",
+    "INSERT INTO names VALUES ('ogham-worker', 1, 3, 2, 'boot-now', 0, 0, 'claude', 's-c',"
+    " NULL, NULL)",
+    "INSERT INTO sightings VALUES ('ogham-worker', 'claude', 's-a', 'boot-now', 1)",
+    "INSERT INTO origins VALUES ('claude', 's-f', 'fork')",
+    "PRAGMA user_version=4",
+)
+
+
+def test_a_version_four_bindings_file_opens_as_version_five_with_every_table_recreated(
+    tmp_path,
+):
+    # KC7: GRO-82's bump resets every bindings table of the version before, so no
+    # sighting is left without the successor columns.
+    path = tmp_path / "bindings.sqlite3"
+    with closing(sqlite3.connect(path)) as raw:
+        for statement in _SCHEMA_4:
+            raw.execute(statement)
+        raw.commit()
+    store = bindings.open_bindings(path)
+    try:
+        assert (store.rows(), store.names()) == ([], [])
+        assert store._db.execute("SELECT COUNT(*) FROM sightings").fetchone() == (0,)
+        assert store._db.execute("SELECT COUNT(*) FROM origins").fetchone() == (0,)
+        assert {"successor_harness", "successor_session"} <= _columns(store._db, "sightings")
+        assert store._db.execute("PRAGMA user_version").fetchone() == (5,)
+    finally:
+        store.close()
+    assert bindings.SCHEMA_VERSION == 5
