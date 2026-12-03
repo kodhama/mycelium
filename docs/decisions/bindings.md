@@ -887,3 +887,61 @@ source, and keeps a fork or nested origin across a reboot.
     row now names that pid), and a `/resume` back to A in P is kept out of
     N. Before this slice it was current. The A21 and X10 pins don't take
     that detour and are unchanged.
+
+## 2026-12-03 the `/resume` back judged by who took the name (GRO-82)
+
+This story closes the two known limits the U4 entry left open: "A holder
+resumed into a kept-out session's process lets it back" (N1) and "The
+`/resume` back is judged by the row's last pid" (N2). Hub plan
+`areas/agent-comms/plans/2026-12-03-gro-82-kept-out-resume.md`; the lead's
+ruling on GRO-82 chose its rule, option (a), over the issue's candidate.
+
+- **The rule.** A session is exempt from keep-out of a name (KC3) as A21's
+  `/resume` back only when another session of its own process took the name
+  from it, and that session still holds the name, current, in the caller's
+  process. "Took the name from it" means the session was the name's holder,
+  and the other became the holder in one decision: current by a `/clear` or
+  `/resume` with the name, a fresh bind, the holder decided again, or
+  `adopt`; or, with no launch name, the holder under the lease (KC4). "Its
+  own process" means the same harness, boot and pid, or, for a superseded
+  holder, the name's `lease_pid` (F4). Nothing else exempts a session: not a
+  session kept out of the name and then superseded by A30 when the holder
+  moved into its process (N1, the kept-out case), not one an outsider took
+  the name from in another process (N1, the outsider case), and not one that
+  was only provisional for the name or unbound under it.
+- **Why not the issue's candidate.** "Exempt a row only if it was superseded
+  by a session of its own process that still holds N" reads true of N1's
+  kept-out case: once the holder is resumed into the kept-out session's
+  process, it is a session of that process, it supersedes the kept-out
+  session there, and it still holds the name. So the fact recorded is who
+  took the name, not who superseded the row. This follows KC4 ("a kept-out
+  row never succeeds to the name it is kept out of") and RC2 ("by process
+  succession in the holder's own process") of the U4c plan.
+- **The stored fact.** A sighting gains `successor_harness` and
+  `successor_session`: the session that took the name from this one. It is
+  set on the holder's sighting when a session of its own process takes the
+  name, read before the holder changes, and cleared whenever the sighting's
+  epoch is set (the session goes provisional, becomes current, adopts, or
+  succeeds with no launch name), so a session that has held the name since
+  carries no stale successor. Sightings are never pruned, so the fact
+  survives hub U5's row pruning, as `origins` does.
+- **The row's pid no longer counts.** A re-confirm still rewrites a
+  superseded row's pid, but the exemption no longer reads it. So a `/resume`
+  back after a detour to another process is current again, as before U4
+  (N2 closed). The row, when there is one, must still be of this boot,
+  superseded and under the name.
+- **Two outcomes change besides N1 and N2.** A superseded session that was
+  only provisional for the name, or unbound under it, is no longer exempt:
+  before, any superseded row of this boot back at its own pid was. And a
+  `/resume` back whose row was pruned is now exempt, since the sighting
+  carries the fact; no path reaches it before hub U5 prunes rows. Both are
+  pinned.
+- **Unchanged:** A21, X8 (per name: keep-out of one name doesn't touch
+  another's lease), X10 (a nameless successor holds the name unbound, so the
+  `/resume` back is never decided again), every F4 pin (a superseded holder
+  is the holder, which keep-out never applies to), and the U4 review-round
+  pins.
+- **Schema 5.** The sightings columns are new, so a version-4 file is reset
+  on open, as the U2 and U4 entries say. The hooks are still unreleased.
+- **Known limits.** N1 and N2 are closed. The others restated in the U4 entry
+  stand.
