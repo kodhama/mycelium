@@ -26,7 +26,9 @@ facts, U4c KC1) in one snapshot. The rules are in docs/decisions/bindings.md. In
   rename or restart rewrites, keep it out of a name another session has held
   since it last held it or went provisional for it, or, after a reboot, since
   the first holder of the new boot. It gates succession to that name, except
-  for a superseded session back by KC6's exceptions.
+  for a superseded session back by KC6's exceptions. A sighting also names the
+  session that took the name from it in its own process (GRO-82), which is what
+  marks A21's `/resume` back.
 - **Generations, per name**, rise when a binding becomes current by a fresh
   start, a `/clear` or a `/resume` onto another session in the same process,
   or an adoption. A resume or compaction of the same session keeps its own, and
@@ -57,7 +59,7 @@ from mycelium.launch import Launch
 from mycelium.store import files
 from mycelium.topology import MAINTAINER
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 BUSY_TIMEOUT_SECONDS = 30
 SOURCES = ("startup", "resume", "compact", "clear", "fork")
 """SessionStart sources, as Claude names them; U11 maps Codex's onto these."""
@@ -109,6 +111,8 @@ _SCHEMA = (
         session_id TEXT NOT NULL,
         boot TEXT NOT NULL,
         epoch INTEGER,
+        successor_harness TEXT,
+        successor_session TEXT,
         PRIMARY KEY (name, harness, session_id)
     )""",
     """CREATE TABLE IF NOT EXISTS origins (
@@ -651,7 +655,7 @@ class Bindings:
         claim = context.claim(found.name)
         record = self._lapse(record, claim, context)
         # Keep-out of the name gates succession to it (KC3, KC4), except A21's /resume back.
-        exempt = _resumes_back(row, found.name, caller, context)
+        exempt = self._resumes_back(row, record, found.key, caller, context)
         if not exempt and self._kept_out(record, found.key, context.boot):
             # Another session holds the name now, and with it any lease it adopted.
             return replace(found, reason=HELD_SINCE.format(name=found.name))
@@ -801,22 +805,81 @@ class Bindings:
         nothing passes. A session still bound to another name, or kept out of this one
         whatever its row points at (KC3), never succeeds, unless it is A21's /resume back:
         it supersedes the holder as a non-heir (F4). A fork or nested session never gets
-        here (`_decide`)."""
+        here (`_decide`). The holder it replaces, of its own process, records it as the
+        session that took the name from it (GRO-82)."""
         for other in own:
             for record in self._held_by(other.key):
                 if other.name not in (record.name, None):
                     continue
                 if found.name not in (None, record.name):
                     continue
-                exempt = _resumes_back(row, record.name, caller, context)
+                exempt = self._resumes_back(row, record, found.key, caller, context)
                 if not exempt and self._kept_out(record, found.key, context.boot):
                     continue
                 claim = context.claim(record.name)
                 if claim.nonce != record.nonce or not self._in_force(record, claim, None, context):
                     continue
+                self._took_from(record, found.key, caller.pid, context)
                 self._set_holder(record.name, found.key)
                 self._sight(record.name, found.key, context.boot, record.epoch)
         return found
+
+    def _took_from(
+        self, record: NameRecord, by: tuple[str, str], pid: int | None, context: Context
+    ) -> None:
+        """GRO-82: `by` is taking the name from its holder. When that holder runs in
+        `by`'s process (same harness, boot and pid, or, superseded, in the name's
+        `lease_pid`), the holder's sighting records `by` as the session that took the
+        name from it: what A21's /resume back is judged by. Read before the holder
+        changes."""
+        if pid is None or record.holder is None or record.holder == by:
+            return
+        held = self._holder(record)
+        if held is None or held.harness != by[0] or held.boot != context.boot:
+            return
+        if held.pid != pid and not (held.state == "superseded" and record.lease_pid == pid):
+            return
+        self._db.execute(
+            "UPDATE sightings SET successor_harness = ?, successor_session = ?"
+            " WHERE name = ? AND harness = ? AND session_id = ?",
+            (*by, record.name, *held.key),
+        )
+
+    def _resumes_back(
+        self,
+        row: Binding | None,
+        record: NameRecord,
+        key: tuple[str, str],
+        caller: Caller,
+        context: Context,
+    ) -> bool:
+        """A21's /resume back (GRO-82): the session that took the name from this one in
+        its own process still holds it, current, in the caller's process. KC3 keep-out
+        never stops it from succeeding there. Judged by the sighting, which outlives a
+        pruned row; the row, if any, is of this boot, superseded and under the name. A
+        session kept out and then superseded there (A30), one an outsider took the name
+        from, and one only provisional for it get no such pass."""
+        if caller.pid is None:
+            return False
+        if row is not None and (
+            row.boot != context.boot or row.state != "superseded" or row.name != record.name
+        ):
+            return False
+        seen = self._db.execute(
+            "SELECT successor_harness, successor_session FROM sightings"
+            " WHERE name = ? AND harness = ? AND session_id = ?",
+            (record.name, *key),
+        ).fetchone()
+        if seen is None or seen[1] is None or record.holder != (seen[0], seen[1]):
+            return False
+        holder = self._holder(record)
+        return (
+            holder is not None
+            and holder.state == "current"
+            and holder.boot == context.boot
+            and holder.harness == caller.harness
+            and holder.pid == caller.pid
+        )
 
     def _kept_out(self, record: NameRecord, key: tuple[str, str], boot: str) -> bool:
         """KC3: the session stays out of the name until it adopts the lease or starts
@@ -846,10 +909,16 @@ class Bindings:
     ) -> None:
         """KC3: make the session's sighting of the name, at this boot, if it has none;
         with `refresh`, move its boot to this one and its epoch up to `epoch`. Only the
-        name's own transitions call it, and an epoch never falls (I6)."""
+        name's own transitions call it, and an epoch never falls (I6). Setting an epoch
+        clears the session that took the name from it (GRO-82): the session has held
+        the name, or gone provisional for it, since."""
         update = (
             "UPDATE SET boot = excluded.boot,"
-            " epoch = COALESCE(MAX(epoch, excluded.epoch), epoch, excluded.epoch)"
+            " epoch = COALESCE(MAX(epoch, excluded.epoch), epoch, excluded.epoch),"
+            " successor_harness = CASE WHEN excluded.epoch IS NULL"
+            " THEN successor_harness END,"
+            " successor_session = CASE WHEN excluded.epoch IS NULL"
+            " THEN successor_session END"
             if refresh
             else "NOTHING"
         )
@@ -882,8 +951,13 @@ class Bindings:
         self, found: Binding, context: Context, also: Sequence[Binding] = ()
     ) -> Bound:
         """Write `found` as the name's holder: raise the hold count, record the boot, the
-        holder and its nonce, and clear `lease_pid` (I1, I3, I4; KC5)."""
+        holder and its nonce, and clear `lease_pid` (I1, I3, I4; KC5). A holder of its
+        own process that it replaces records it as the session that took the name
+        (GRO-82)."""
         rivals = self._rivals(found)
+        record = self._name(found.name)
+        if record is not None:
+            self._took_from(record, found.key, found.pid, context)
         done = self._db.execute(
             "UPDATE names SET epoch = epoch + 1, held_boot = ?, holder_harness = ?,"
             " holder_session = ?, nonce = ?, lease_pid = NULL WHERE name = ?",
@@ -1063,20 +1137,6 @@ class Bindings:
         if done.rowcount != 1:
             raise RuntimeError(f"no name record for {name}")
         return self._name(name).generation
-
-
-def _resumes_back(row: Binding | None, name: str, caller: Caller, context: Context) -> bool:
-    """A21's /resume back: a superseded row of this boot, resumed into its own process
-    under its own name. KC3 keep-out never stops it from succeeding there; a superseded
-    session resumed into another process, or under another name, gets no such pass."""
-    return (
-        row is not None
-        and row.boot == context.boot
-        and row.state == "superseded"
-        and row.name == name
-        and caller.pid is not None
-        and row.pid == caller.pid
-    )
 
 
 def _carries(claim: lease.Claim, boot: str | None, nonce: str | None) -> bool:
