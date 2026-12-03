@@ -255,3 +255,32 @@ Known limits:
 - The ordering holds against a process crash. Files are replaced without an
   fsync, as before this change, so after a power loss what survives depends
   on the file system.
+
+**2026-12-03 entry: corrections to the 2026-12-02 entry (GRO-71 residuals,
+carried by GRO-82).** The Residuals section of mycelium#9's pull request
+listed five places where that entry says too much or too little; GRO-71
+comment `f7926958` sent them to this story. The 2026-12-02 entry stays as
+written above.
+
+- **A future stamp blocks less than it says, but still holds refreshes.**
+  "A stored stamp in the future, left by a clock set back, is ignored, so it
+  can't block commits" holds for the commit guard only. Read it as: "is
+  ignored by the commit guard; a future stamp on the cache can still hold
+  refreshes on the old index until the clock catches up". A cache whose
+  `read_at` is later than a refresh's own reading is served to it, from
+  another answer of the helper's too.
+- **A drainer's cursor across a lost baseline.** Besides `next` falling, a
+  drainer treats the outbox's `acked` falling below its own last ack as a
+  lost baseline, since `next` can grow back past its old cursor.
+- **A crash before the commit.** "A process crash before the commit changes
+  nothing" should add: "but the deleted cache, which the next call rebuilds".
+- **The superseded lines.** Two more earlier lines are superseded and stay
+  above as written: the location of holds, "holds in
+  `state/index/holds.json`" (in "Where the files live"), and that of the
+  published names, "in `state/index/published.json`" (in "Names the last
+  rebuild published are kept in state"). Both now live in
+  `state/index/baseline.json`.
+- **What `pending` returns.** `index.pending(paths)` returns the outbox:
+  `next`, `acked`, the entries, and a computed `lost`, the count of changes
+  past `acked` that were dropped at the limit unread. Each entry's `at` is the
+  time of the refresh that appended it.
