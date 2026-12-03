@@ -2689,3 +2689,66 @@ def test_a_superseded_holder_resumed_back_nameless_in_its_process_succeeds_its_h
     assert _record(world).holder == ("claude", "s-a")
     named = world.bind(A, source="resume").binding
     assert (named.state, named.nonce) == ("current", "n1")
+
+
+# GRO-82: the /resume back is judged by who took the name, not by the row's last pid.
+# N1 and N2 are the probes of GRO-82 comment 156ae9aa, kept as regression tests.
+
+Q = 3003  # K's process
+
+
+def _h_takes_n(world, h, lease):
+    if lease == "live_claim":
+        _holder_with_a_live_lease(world, caller=h)  # H adopts n1, claim marked live
+    else:
+        world.bind(h, launch=N)
+
+
+@pytest.mark.parametrize("variant", ["kept_out", "outsider"])
+@pytest.mark.parametrize("lease_kind", ["live_claim", "no_lease"])
+def test_a_holder_resumed_into_a_kept_out_sessions_process_does_not_let_it_back(
+    world, variant, lease_kind
+):
+    # N1: K is kept out of N (a), or an outsider H took N from it (b), in pid Q. H is
+    # /resumed into Q, which supersedes K there (A30). K's /resume in Q stays out of N.
+    k, h = claude(Q, "s-k"), claude(P, "s-h")
+    if variant == "kept_out":
+        world.boot = "boot-old"
+        world.bind(k, launch=N)
+        world.boot = BOOT
+        _h_takes_n(world, h, lease_kind)
+        out = world.bind(k, launch=N, source="resume").binding
+        assert out.state == "unbound" and out.reason == bindings.HELD_SINCE.format(name=N)
+    else:
+        world.bind(k, launch=N)
+        _h_takes_n(world, h, lease_kind)
+        assert world.resolve(k).state == "superseded"
+    generation = _record(world).generation
+    world.bind(claude(Q, "s-h"), launch=N, source="resume")
+    assert world.resolve(k).state == "superseded"
+    back = world.bind(k, launch=N, source="resume").binding
+    assert back.state != "current"
+    assert back.nonce is None
+    assert _record(world).holder == ("claude", "s-h")
+    assert _record(world).generation == generation
+
+
+@pytest.mark.parametrize("lease_kind", ["live_claim", "no_lease"])
+def test_a_resume_back_after_a_detour_to_another_process_is_current(world, lease_kind):
+    # N2: A holds N in P; a /clear in P makes C current; A is resumed in 5005 and stays
+    # superseded there, which rewrites its row's pid; A's /resume back in P is A21's.
+    a, c = claude(P, "s-a"), claude(P, "s-c")
+    if lease_kind == "live_claim":
+        _holder_with_a_live_lease(world, caller=a)
+    else:
+        world.bind(a, launch=N)
+    assert world.bind(c, launch=N, source="clear").binding.state == "current"
+    away = world.bind(claude(5005, "s-a"), launch=N, source="resume").binding
+    assert (away.state, away.pid) == ("superseded", 5005)
+    generation = _record(world).generation
+    back = world.bind(a, launch=N, source="resume")
+    assert back.binding.state == "current"
+    assert back.binding.generation == generation + 1
+    assert back.binding.nonce == ("n1" if lease_kind == "live_claim" else None)
+    assert [old.session_id for old in back.superseded] == ["s-c"]
+    assert _record(world).holder == ("claude", "s-a")
