@@ -164,9 +164,10 @@ it isn't.** The harness hooks bind it at every SessionStart. The rules are in
   with its generation and lease, and a superseded one stays superseded. Two
   exceptions: a current session whose launch names now disagree is unbound,
   and a `/resume` back to a session its own process left makes it current
-  again at a new generation. That is a session whose name another session
-  of its process took from it, back where that session still holds the
-  name, even if it was resumed in another process in between.
+  again at a new generation. That is a session that lost the name to a
+  `/clear` or `/resume` in its own process, back in that process while the
+  name has passed only that way since and its holder runs there, even if
+  the session was resumed in another process in between.
 - **A superseded, kept-out, fork or nested session keeps its state at every
   SessionStart of the boot**, whatever its process or source, a new process
   started with source `startup` included, and under another herdr name too.
