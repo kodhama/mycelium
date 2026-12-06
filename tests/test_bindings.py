@@ -2690,7 +2690,7 @@ def test_a_superseded_holder_resumed_back_nameless_in_its_process_succeeds_its_h
     assert (named.state, named.nonce) == ("current", "n1")
 
 
-# GRO-82: the /resume back is judged by who took the name, not by the row's last pid.
+# GRO-82: the /resume back is judged by the name's succession run, not by the row's last pid.
 # N1 and N2 are the probes of GRO-82 comment 156ae9aa, kept as regression tests.
 
 Q = 3003  # K's process
@@ -2791,7 +2791,7 @@ def test_a_kept_out_sessions_nameless_resume_never_takes_the_holders_live_lease(
 
 def _run(world, name=N):
     """N's succession run (KTD2)."""
-    return world.store._db.execute("SELECT run FROM names WHERE name = ?", (name,)).fetchone()[0]
+    return _record(world, name).run
 
 
 def _lost(world, session, name=N):
@@ -2823,7 +2823,7 @@ def test_the_run_is_kept_and_the_loss_recorded_only_on_process_succession(world)
 @pytest.mark.parametrize("lease_kind", ["live_claim", "no_lease"])
 def test_a_resume_back_after_a_chain_of_clears_is_current(world, lease_kind):
     # R1: A -> B -> C by /clears in P is one succession run, so A's /resume back in P
-    # is still A21's (as at 3b55682); a single stored successor would name B, not C.
+    # is still A21's, as at 3b55682.
     a = claude(P, "s-a")
     _h_takes_n(world, a, lease_kind)
     world.bind(claude(P, "s-b"), launch=N, source="clear")
