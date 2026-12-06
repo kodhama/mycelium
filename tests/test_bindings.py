@@ -2737,10 +2737,7 @@ def test_a_resume_back_after_a_detour_to_another_process_is_current(world, lease
     # N2: A holds N in P; a /clear in P makes C current; A is resumed in 5005 and stays
     # superseded there, which rewrites its row's pid; A's /resume back in P is A21's.
     a, c = claude(P, "s-a"), claude(P, "s-c")
-    if lease_kind == "live_claim":
-        _holder_with_a_live_lease(world, caller=a)
-    else:
-        world.bind(a, launch=N)
+    _h_takes_n(world, a, lease_kind)
     assert world.bind(c, launch=N, source="clear").binding.state == "current"
     away = world.bind(claude(5005, "s-a"), launch=N, source="resume").binding
     assert (away.state, away.pid) == ("superseded", 5005)
@@ -2765,24 +2762,152 @@ def test_a_resume_back_whose_row_was_pruned_is_still_the_resume_back(world):
     assert [old.session_id for old in back.superseded] == ["s-c"]
 
 
-def _successor(world, session, name=N):
+@pytest.mark.parametrize("variant", ["kept_out", "outsider"])
+def test_a_kept_out_sessions_nameless_resume_never_takes_the_holders_live_lease(world, variant):
+    # Lead ruling on GRO-82's plan P2: N1's setup under a live claim. K's nameless
+    # /resume in Q, where H now holds N, does not succeed H (KC4 needs a holder of
+    # K's own), and K's named /resume after it is still not current.
+    k, h = claude(Q, "s-k"), claude(P, "s-h")
+    if variant == "kept_out":
+        world.boot = "boot-old"
+        world.bind(k, launch=N)
+        world.boot = BOOT
+        _h_takes_n(world, h, "live_claim")
+        world.bind(k, launch=N, source="resume")
+    else:
+        world.bind(k, launch=N)
+        _h_takes_n(world, h, "live_claim")
+    world.bind(claude(Q, "s-h"), launch=N, source="resume")
+    generation = _record(world).generation
+    nameless = world.bind(k, launch=NO_NAME, source="resume").binding
+    assert nameless.nonce is None
+    assert (_record(world).holder, _record(world).nonce) == (("claude", "s-h"), "n1")
+    named_back = world.bind(k, launch=N, source="resume").binding
+    assert named_back.state != "current"
+    assert named_back.nonce is None
+    assert (_record(world).holder, _record(world).nonce) == (("claude", "s-h"), "n1")
+    assert _record(world).generation == generation
+
+
+def _run(world, name=N):
+    """N's succession run (KTD2)."""
+    return world.store._db.execute("SELECT run FROM names WHERE name = ?", (name,)).fetchone()[0]
+
+
+def _lost(world, session, name=N):
+    """The session's recorded loss of the name: (lost_run, lost_pid) (KTD4)."""
     return world.store._db.execute(
-        "SELECT successor_harness, successor_session FROM sightings"
+        "SELECT lost_run, lost_pid FROM sightings"
         " WHERE name = ? AND harness = 'claude' AND session_id = ?",
         (name, session),
     ).fetchone()
 
 
-def test_the_successor_is_recorded_when_the_name_is_taken_and_cleared_when_won_back(world):
-    # KTD3, KTD4: C's /clear in P takes N from A, so A's sighting names C. A's /resume
-    # back takes N from C: C's sighting names A, and A's, whose epoch is set, names none.
+def test_the_run_is_kept_and_the_loss_recorded_only_on_process_succession(world):
+    # KTD3-KTD5: C's /clear in P keeps the run and records A's loss at P. A's /resume
+    # back keeps it too: C records the loss and A's epoch clears A's. An outsider's take
+    # in another pid raises the run and records nothing on the old holder's sighting.
+    a, c = claude(P, "s-a"), claude(P, "s-c")
+    world.bind(a)
+    run = _run(world)
+    world.bind(c, source="clear")
+    assert (_run(world), _lost(world, "s-a")) == (run, (run, P))
+    assert world.bind(a, source="resume").binding.state == "current"
+    assert _run(world) == run
+    assert (_lost(world, "s-c"), _lost(world, "s-a")) == ((run, P), (None, None))
+    assert world.bind(claude(5005, "s-x")).binding.state == "current"
+    assert _run(world) == run + 1
+    assert _lost(world, "s-a") == (None, None)
+
+
+@pytest.mark.parametrize("lease_kind", ["live_claim", "no_lease"])
+def test_a_resume_back_after_a_chain_of_clears_is_current(world, lease_kind):
+    # R1: A -> B -> C by /clears in P is one succession run, so A's /resume back in P
+    # is still A21's (as at 3b55682); a single stored successor would name B, not C.
+    a = claude(P, "s-a")
+    _h_takes_n(world, a, lease_kind)
+    world.bind(claude(P, "s-b"), launch=N, source="clear")
+    world.bind(claude(P, "s-c"), launch=N, source="clear")
+    generation = _record(world).generation
+    back = world.bind(a, launch=N, source="resume")
+    assert (back.binding.state, back.binding.generation) == ("current", generation + 1)
+    assert back.binding.nonce == ("n1" if lease_kind == "live_claim" else None)
+    assert [old.session_id for old in back.superseded] == ["s-c"]
+
+
+def test_a_resume_back_after_the_predecessor_returned_and_lost_again_is_current(world):
+    # R1: A -> B by /clear, A back by /resume, then A -> D by /clear, all in P. B lost
+    # N in this same run, so its /resume back in P is current and D is superseded.
+    world.bind(claude(P, "s-a"))
+    world.bind(claude(P, "s-b"), source="clear")
+    assert world.bind(claude(P, "s-a"), source="resume").binding.state == "current"
+    world.bind(claude(P, "s-d"), source="clear")
+    back = world.bind(claude(P, "s-b"), source="resume")
+    assert back.binding.state == "current"
+    assert [old.session_id for old in back.superseded] == ["s-d"]
+    assert _record(world).holder == ("claude", "s-b")
+
+
+def test_a_predecessor_whose_successor_lost_and_regained_the_name_stays_out(world):
+    # R2: B took N from A by /clear in P, an outsider X took it in 5005, and B took it
+    # back by adopting a lease. The run ended at X's take, so A's /resume in P stays out.
+    world.bind(claude(P, "s-a"))
+    b = claude(P, "s-b")
+    world.bind(b, source="clear")
+    assert world.bind(claude(5005, "s-x")).binding.state == "current"
+    world.claim(nonce="n2")
+    assert world.adopt(b, "n2").binding.state == "current"
+    back = world.bind(claude(P, "s-a"), source="resume").binding
+    assert (back.state, back.reason) == ("unbound", bindings.HELD_SINCE.format(name=N))
+    assert (_record(world).holder, _record(world).nonce) == (("claude", "s-b"), "n2")
+
+
+def test_a_predecessor_following_its_successor_into_another_pid_stays_out(world):
+    # R2: C took N from A by /clear in P and was resumed into 5005, still current. A
+    # lost N in P, not in 5005, so A's /resume into 5005 stays out (KTD6's lost_pid).
+    world.bind(claude(P, "s-a"))
+    world.bind(claude(P, "s-c"), source="clear")
+    assert world.bind(claude(5005, "s-c"), source="resume").binding.state == "current"
+    back = world.bind(claude(5005, "s-a"), source="resume").binding
+    assert (back.state, back.reason) == ("unbound", bindings.HELD_SINCE.format(name=N))
+    assert _record(world).holder == ("claude", "s-c")
+
+
+@pytest.mark.parametrize("path", ["reboot", "renamed_away"])
+def test_a_pruned_predecessor_stays_out_once_the_run_has_ended(world, path):
+    # R2, R3: A lost N to C by /clear in P, and A's row was pruned. After a reboot the
+    # sighting is of another boot; after C renamed itself away, N's holder is not named
+    # N. Either way A's named /resume in P does not take N.
     a, c = claude(P, "s-a"), claude(P, "s-c")
     world.bind(a)
     world.bind(c, source="clear")
-    assert _successor(world, "s-a") == ("claude", "s-c")
-    assert world.bind(a, source="resume").binding.state == "current"
-    assert _successor(world, "s-c") == ("claude", "s-a")
-    assert _successor(world, "s-a") == (None, None)
+    world.store._db.execute("DELETE FROM bindings WHERE session_id = 's-a'")
+    if path == "reboot":
+        world.boot = "boot-after"
+        assert world.bind(c, source="resume").binding.state == "current"
+    else:
+        _rename_away(world, c, to=M)
+    back = world.bind(a, source="resume").binding
+    assert back.state != "current"
+    assert back.reason == bindings.HELD_SINCE.format(name=N)
+    assert _record(world).holder == ("claude", "s-c")
+
+
+def test_f4s_resume_back_under_the_lease_keeps_the_run(world):
+    # R4, F4: the non-heir's resume into P supersedes H without taking N, and H's
+    # /resume back in lease_pid is H -> H. The run never moves, and H records no loss.
+    t = _t_a_fork_of_n(world)
+    _holder_with_a_live_lease(world)
+    run = _run(world)
+    world.bind(claude(P, t.session_id), source="resume")
+    assert (_record(world).holder, _record(world).lease_pid, _run(world)) == (
+        ("claude", "s-a"),
+        P,
+        run,
+    )
+    assert world.bind(A, source="resume").binding.state == "current"
+    assert _run(world) == run
+    assert _lost(world, "s-a") == (None, None)
 
 
 def test_a_predecessor_kept_out_of_the_name_is_not_the_resume_back(world):
@@ -2838,8 +2963,8 @@ _SCHEMA_4 = (
 def test_a_version_four_bindings_file_opens_as_version_five_with_every_table_recreated(
     tmp_path,
 ):
-    # KC7: GRO-82's bump resets every bindings table of the version before, so no
-    # sighting is left without the successor columns.
+    # KTD7: GRO-82's bump resets every bindings table of the version before, so no
+    # name is left without its run and no sighting without its loss columns.
     path = tmp_path / "bindings.sqlite3"
     with closing(sqlite3.connect(path)) as raw:
         for statement in _SCHEMA_4:
@@ -2850,7 +2975,10 @@ def test_a_version_four_bindings_file_opens_as_version_five_with_every_table_rec
         assert (store.rows(), store.names()) == ([], [])
         assert store._db.execute("SELECT COUNT(*) FROM sightings").fetchone() == (0,)
         assert store._db.execute("SELECT COUNT(*) FROM origins").fetchone() == (0,)
-        assert {"successor_harness", "successor_session"} <= _columns(store._db, "sightings")
+        assert "run" in _columns(store._db, "names")
+        sightings = _columns(store._db, "sightings")
+        assert {"lost_run", "lost_pid"} <= sightings
+        assert not {"successor_harness", "successor_session"} & sightings
         assert store._db.execute("PRAGMA user_version").fetchone() == (5,)
     finally:
         store.close()
