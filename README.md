@@ -166,7 +166,8 @@ it isn't.** The harness hooks bind it at every SessionStart. The rules are in
   and a `/resume` back to a session its own process left makes it current
   again at a new generation. That is a session that lost the name to a
   `/clear` or `/resume` in its own process, back in that process while the
-  name has passed only that way since and its holder runs there, even if
+  name has passed only that way since and its holder runs there, current
+  under the name, even if
   the session was resumed in another process in between.
 - **A superseded, kept-out, fork or nested session keeps its state at every
   SessionStart of the boot**, whatever its process or source, a new process

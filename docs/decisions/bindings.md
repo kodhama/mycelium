@@ -892,7 +892,9 @@ source, and keeps a fork or nested origin across a reboot.
 
 This story closes the two known limits the U4 entry left open: "A holder
 resumed into a kept-out session's process lets it back" (N1) and "The
-`/resume` back is judged by the row's last pid" (N2). Hub plan
+`/resume` back is judged by the row's last pid" (N2). These are the U4
+entry's N1 and N2, not the N1 and N2 that earlier entries use for other
+things. Hub plan
 `areas/agent-comms/plans/2026-12-03-gro-82-kept-out-resume.md`, at hq
 `b529290`. The lead's rulings on GRO-82 chose the rule (`0ed9a688`) and how
 it is stored (`b42c83a8`).
@@ -957,7 +959,11 @@ it is stored (`b42c83a8`).
   before. A successor that went provisional in the predecessor's process and
   then adopted the lease ends the run, since an adoption takes the name by
   the nonce, so the predecessor's `/resume` back there stays out; before, it
-  was current. All are pinned.
+  was current. A superseded holder resumed into another pid, while
+  `lease_pid` stays its old one, loses the name by process succession when a
+  named `/clear` in `lease_pid` takes it, so its `/resume` back there is
+  current; before, it stayed out, since its row's pid had moved. All are
+  pinned.
 - **Unchanged:** A21, X8 (per name: keep-out of one name doesn't touch
   another's lease), X10 (a nameless successor holds the name unbound, so the
   `/resume` back is never decided again), X11, every F4 pin (a superseded
@@ -968,11 +974,12 @@ it is stored (`b42c83a8`).
   say. The hooks are still unreleased.
 - **Known limits.** N1 and N2 are closed. The others restated in the U4 entry
   stand. Two more:
-  - **Recording a loss reads the old holder's row pid.** A holder that was
-    superseded and then resumed into another pid has left its process, so a
-    take in its old pid raises the run, and its `/resume` back there stays
-    out, as before this story. The exemption itself never reads the row's
-    pid.
+  - **With no live lease, recording a loss reads the old holder's row
+    pid.** A holder that was superseded and then resumed into another pid
+    has left its process, so a take in its old pid raises the run, and its
+    `/resume` back there stays out, as before this story. Under a lease, the
+    name's `lease_pid` decides instead, as the outcomes above say. The
+    exemption itself never reads the row's pid.
   - **A predecessor with no row under the name keeps its loss.** One that
     renamed itself away, or held the name with no launch name, keeps
     `lost_run` and `lost_pid` on the name, and while its row stands the

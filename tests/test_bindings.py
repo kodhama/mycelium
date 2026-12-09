@@ -2951,6 +2951,21 @@ def test_f4s_resume_back_under_the_lease_keeps_the_run(world):
     assert _lost(world, "s-a") == (None, None)
 
 
+def test_a_named_clear_in_lease_pid_keeps_the_run_wherever_the_superseded_holder_went(world):
+    # R1, F4: superseded H (A) is resumed into 1500 and lease_pid stays P. C's named
+    # /clear in P is process succession under the lease, so the run is kept and H's
+    # /resume back in P is current, wherever H's row last ran.
+    _non_heir_resumes_into_p(world)
+    run = _run(world)
+    assert world.bind(claude(1500, "s-a"), source="resume").binding.state == "superseded"
+    assert _record(world).lease_pid == P
+    assert world.bind(claude(P, "s-c"), source="clear").binding.state == "current"
+    assert (_run(world), _lost(world, "s-a")) == (run, (run, P))
+    back = world.bind(A, source="resume")
+    assert back.binding.state == "current"
+    assert [old.session_id for old in back.superseded] == ["s-c"]
+
+
 def test_a_predecessor_kept_out_of_the_name_is_not_the_resume_back(world):
     # Lead ruling on GRO-82 (a): A, kept out of N and unbound in P, is superseded there
     # when T's /clear takes N. N was not taken from A, so A's /resume back stays out.
