@@ -923,8 +923,9 @@ it is stored (`b42c83a8`).
   another pid. The lead's second ruling replaced it with the run.
 - **The stored facts.** Each name record keeps `run`, which rises on every
   change of holder except process succession in the old holder's process:
-  a first holder, a first holder of a new boot, an outsider's take in another
-  pid, a fresh take after keep-out, a take in the pid of a holder that
+  a first holder, another session's first take in a new boot (the last
+  holder taking the name back changes no holder, so it keeps the run), an
+  outsider's take in another pid, a fresh take after keep-out, a take in the pid of a holder that
   renamed itself away, and any `adopt` by another session, which takes the
   name by the lease's nonce. A `/clear` or `/resume` onto another session in
   the holder's pid, A21's `/resume` back itself, a named `/clear` in
@@ -934,7 +935,8 @@ it is stored (`b42c83a8`).
   sighting records `lost_run` (the run) and `lost_pid` (the new holder's
   pid). Setting the sighting's epoch clears both: the session went
   provisional, became current, adopted, or succeeded with no launch name.
-  Name records and sightings are never pruned, so the facts survive hub U5's
+  So does moving the sighting to another boot, since a loss is a fact of its
+  own boot. Name records and sightings are never pruned, so the facts survive hub U5's
   row pruning, as `origins` does.
 - **The exemption reads them, never the row's pid.** The sighting is of this
   boot, its `lost_run` equals the name's run and its `lost_pid` the caller's
@@ -952,7 +954,10 @@ it is stored (`b42c83a8`).
   carries the fact; no path reaches it before hub U5 prunes rows. A whole
   succession run counts, not only the direct successor: after A to B to C by
   `/clear`s in one process, A's `/resume` back there is current, as it was
-  before. All are pinned.
+  before. A successor that went provisional in the predecessor's process and
+  then adopted the lease ends the run, since an adoption takes the name by
+  the nonce, so the predecessor's `/resume` back there stays out; before, it
+  was current. All are pinned.
 - **Unchanged:** A21, X8 (per name: keep-out of one name doesn't touch
   another's lease), X10 (a nameless successor holds the name unbound, so the
   `/resume` back is never decided again), X11, every F4 pin (a superseded
@@ -962,4 +967,15 @@ it is stored (`b42c83a8`).
   `lost_pid`, so a version-4 file is reset on open, as the U2 and U4 entries
   say. The hooks are still unreleased.
 - **Known limits.** N1 and N2 are closed. The others restated in the U4 entry
-  stand.
+  stand. Two more:
+  - **Recording a loss reads the old holder's row pid.** A holder that was
+    superseded and then resumed into another pid has left its process, so a
+    take in its old pid raises the run, and its `/resume` back there stays
+    out, as before this story. The exemption itself never reads the row's
+    pid.
+  - **A predecessor with no row under the name keeps its loss.** One that
+    renamed itself away, or held the name with no launch name, keeps
+    `lost_run` and `lost_pid` on the name, and while its row stands the
+    exemption refuses it. Once hub U5 prunes that row the exemption would
+    admit it. No path reaches this before hub U5; it belongs with hub U5a's
+    open item.

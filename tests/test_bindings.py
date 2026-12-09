@@ -2790,12 +2790,12 @@ def test_a_kept_out_sessions_nameless_resume_never_takes_the_holders_live_lease(
 
 
 def _run(world, name=N):
-    """N's succession run (KTD2)."""
+    """N's succession run (GRO-82)."""
     return _record(world, name).run
 
 
 def _lost(world, session, name=N):
-    """The session's recorded loss of the name: (lost_run, lost_pid) (KTD4)."""
+    """The session's recorded loss of the name: (lost_run, lost_pid) (GRO-82)."""
     return world.store._db.execute(
         "SELECT lost_run, lost_pid FROM sightings"
         " WHERE name = ? AND harness = 'claude' AND session_id = ?",
@@ -2804,7 +2804,7 @@ def _lost(world, session, name=N):
 
 
 def test_the_run_is_kept_and_the_loss_recorded_only_on_process_succession(world):
-    # KTD3-KTD5: C's /clear in P keeps the run and records A's loss at P. A's /resume
+    # GRO-82: C's /clear in P keeps the run and records A's loss at P. A's /resume
     # back keeps it too: C records the loss and A's epoch clears A's. An outsider's take
     # in another pid raises the run and records nothing on the old holder's sighting.
     a, c = claude(P, "s-a"), claude(P, "s-c")
@@ -2864,13 +2864,54 @@ def test_a_predecessor_whose_successor_lost_and_regained_the_name_stays_out(worl
 
 def test_a_predecessor_following_its_successor_into_another_pid_stays_out(world):
     # R2: C took N from A by /clear in P and was resumed into 5005, still current. A
-    # lost N in P, not in 5005, so A's /resume into 5005 stays out (KTD6's lost_pid).
+    # lost N in P, not in 5005, so A's /resume into 5005 stays out (the sighting's lost_pid).
     world.bind(claude(P, "s-a"))
     world.bind(claude(P, "s-c"), source="clear")
     assert world.bind(claude(5005, "s-c"), source="resume").binding.state == "current"
     back = world.bind(claude(5005, "s-a"), source="resume").binding
     assert (back.state, back.reason) == ("unbound", bindings.HELD_SINCE.format(name=N))
     assert _record(world).holder == ("claude", "s-c")
+
+
+def test_a_predecessor_whose_successor_adopted_the_lease_stays_out(world):
+    # R2: under a pending claim, B's /clear in P goes provisional and supersedes A, and B
+    # adopts the lease. An adoption takes N by the nonce, not by process succession, so
+    # it ends the run and A's /resume in P stays out.
+    world.bind(claude(P, "s-a"))
+    run = _run(world)
+    world.claim(nonce="n2")
+    b = claude(P, "s-b")
+    assert world.bind(b, source="clear").binding.state == "provisional"
+    assert world.adopt(b, "n2").binding.state == "current"
+    assert _run(world) == run + 1
+    back = world.bind(claude(P, "s-a"), source="resume").binding
+    assert (back.state, back.reason) == ("unbound", bindings.HELD_SINCE.format(name=N))
+    assert (_record(world).holder, _record(world).nonce) == (("claude", "s-b"), "n2")
+
+
+def test_a_predecessor_left_behind_by_its_successor_stays_out(world):
+    # R2: C took N from A by /clear in P and was resumed into 5005, still current, with
+    # the run kept. A's loss still matches the run and P, but N's holder no longer runs
+    # in P, so A's /resume in P stays out.
+    world.bind(claude(P, "s-a"))
+    world.bind(claude(P, "s-c"), source="clear")
+    run = _run(world)
+    assert world.bind(claude(5005, "s-c"), source="resume").binding.state == "current"
+    assert (_run(world), _lost(world, "s-a")) == (run, (run, P))
+    back = world.bind(claude(P, "s-a"), source="resume").binding
+    assert back.state != "current"
+    assert _record(world).holder == ("claude", "s-c")
+
+
+def test_a_sighting_moved_to_another_boot_drops_its_recorded_loss(world):
+    # A loss is a fact of the boot it happened in. A sighting refreshed into a new boot
+    # with no epoch (KC3's first sighting of a decision) keeps none, so the boot check
+    # in the /resume back never rests on a later epoch to clear it.
+    world.bind(claude(P, "s-a"))
+    world.bind(claude(P, "s-c"), source="clear")
+    assert _lost(world, "s-a") == (_run(world), P)
+    world.store._sight(N, ("claude", "s-a"), "boot-after")
+    assert _lost(world, "s-a") == (None, None)
 
 
 @pytest.mark.parametrize("path", ["reboot", "renamed_away"])
@@ -2963,7 +3004,7 @@ _SCHEMA_4 = (
 def test_a_version_four_bindings_file_opens_as_version_five_with_every_table_recreated(
     tmp_path,
 ):
-    # KTD7: GRO-82's bump resets every bindings table of the version before, so no
+    # GRO-82's bump resets every bindings table of the version before, so no
     # name is left without its run and no sighting without its loss columns.
     path = tmp_path / "bindings.sqlite3"
     with closing(sqlite3.connect(path)) as raw:

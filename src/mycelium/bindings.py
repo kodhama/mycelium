@@ -845,7 +845,7 @@ class Bindings:
         *,
         succession: bool = True,
     ) -> None:
-        """GRO-82 (KTD3, KTD4): `by` is taking the name from its holder, which has not
+        """GRO-82, the succession run: `by` is taking the name from its holder, which has not
         changed yet. Process succession in the holder's process keeps the name's run,
         and the holder's sighting records the loss: the run and `by`'s pid. The holder's
         row is of this boot and `by`'s harness, under the name or none, and runs in
@@ -877,7 +877,7 @@ class Bindings:
         caller: Caller,
         context: Context,
     ) -> bool:
-        """A21's /resume back (GRO-82, KTD6): the session lost the name by process
+        """A21's /resume back (GRO-82): the session lost the name by process
         succession in the caller's process, and that succession run still holds it, a
         current holder named for it in the caller's pid. KC3 keep-out never stops it
         from succeeding there. Judged by the sighting, which outlives a pruned row; the
@@ -939,13 +939,14 @@ class Bindings:
         """KC3: make the session's sighting of the name, at this boot, if it has none;
         with `refresh`, move its boot to this one and its epoch up to `epoch`. Only the
         name's own transitions call it, and an epoch never falls (I6). Setting an epoch
-        clears the recorded loss (GRO-82, KTD5): the session has held the name, or gone
-        provisional for it, since."""
+        clears the recorded loss (GRO-82): the session has held the name, or gone
+        provisional for it, since. So does moving the boot: a loss is of its own boot."""
+        keep = "excluded.epoch IS NULL AND excluded.boot = boot"
         update = (
             "UPDATE SET boot = excluded.boot,"
             " epoch = COALESCE(MAX(epoch, excluded.epoch), epoch, excluded.epoch),"
-            " lost_run = CASE WHEN excluded.epoch IS NULL THEN lost_run END,"
-            " lost_pid = CASE WHEN excluded.epoch IS NULL THEN lost_pid END"
+            f" lost_run = CASE WHEN {keep} THEN lost_run END,"
+            f" lost_pid = CASE WHEN {keep} THEN lost_pid END"
             if refresh
             else "NOTHING"
         )
