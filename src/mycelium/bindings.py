@@ -847,15 +847,17 @@ class Bindings:
     ) -> None:
         """GRO-82, the succession run: `by` is taking the name from its holder, which has not
         changed yet. Process succession in the holder's process keeps the name's run,
-        and the holder's sighting records the loss: the run and `by`'s pid. The holder's
-        row is of this boot and `by`'s harness, under the name or none, and runs in
-        `by`'s pid, or, superseded, the name's `lease_pid` is `by`'s pid (F4). Any other
-        change of holder raises the run; an adoption (`succession=False`) always does."""
+        and the holder's sighting records the loss: the run and `by`'s pid. The name was
+        last held in this boot, and the holder's row is of this boot and `by`'s harness,
+        under the name or none, and runs in `by`'s pid, or, superseded, the name's
+        `lease_pid` is `by`'s pid (F4). Any other change of holder raises the run, the
+        first take of a new boot included; an adoption (`succession=False`) always does."""
         if record.holder == by:
             return
         held = self._holder(record) if succession and pid is not None else None
         if (
             held is None
+            or record.held_boot != context.boot
             or held.harness != by[0]
             or held.boot != context.boot
             or held.name not in (record.name, None)

@@ -892,9 +892,9 @@ source, and keeps a fork or nested origin across a reboot.
 
 This story closes the two known limits the U4 entry left open: "A holder
 resumed into a kept-out session's process lets it back" (N1) and "The
-`/resume` back is judged by the row's last pid" (N2). These are the U4
-entry's N1 and N2, not the N1 and N2 that earlier entries use for other
-things. Hub plan
+`/resume` back is judged by the row's last pid" (N2). N1 and N2 are
+GRO-82's labels for these two limits; earlier entries, the U4 entry's own
+"(A118, N2)" included, use N1 and N2 for other things. Hub plan
 `areas/agent-comms/plans/2026-12-03-gro-82-kept-out-resume.md`, at hq
 `b529290`. The lead's rulings on GRO-82 chose the rule (`0ed9a688`) and how
 it is stored (`b42c83a8`).
@@ -925,7 +925,8 @@ it is stored (`b42c83a8`).
   another pid. The lead's second ruling replaced it with the run.
 - **The stored facts.** Each name record keeps `run`, which rises on every
   change of holder except process succession in the old holder's process:
-  a first holder, another session's first take in a new boot (the last
+  a first holder, another session's first take in a new boot, even in the
+  process where the old holder was restored only provisional (the last
   holder taking the name back changes no holder, so it keeps the run), an
   outsider's take in another pid, a fresh take after keep-out, a take in the pid of a holder that
   renamed itself away, and any `adopt` by another session, which takes the

@@ -2992,6 +2992,25 @@ def test_a_predecessor_only_provisional_for_the_name_is_not_the_resume_back(worl
     assert _record(world).holder == ("claude", "s-t")
 
 
+def test_a_take_in_a_new_boot_ends_the_run_even_from_a_holder_restored_there(world):
+    # Lead pre-merge review of #10: A held N in boot-old. In this boot A is restored
+    # in P only provisional, under a pending claim, so N was last held in boot-old.
+    # Once the claim expires, T's /clear in P is the boot's first take: the run rises,
+    # A records no loss, and A's /resume back in P stays out.
+    world.boot = "boot-old"
+    world.bind(A)
+    world.boot = BOOT
+    run = _run(world)
+    world.claim(nonce="n2")
+    assert world.bind(A, source="resume").binding.state == "provisional"
+    world.claim(nonce="n2", expires="2026-01-01T00:00:00.000Z")
+    assert world.bind(claude(P, "s-t"), source="clear").binding.state == "current"
+    assert (_run(world), _lost(world, "s-a")) == (run + 1, (None, None))
+    back = world.bind(A, source="resume").binding
+    assert back.state != "current"
+    assert _record(world).holder == ("claude", "s-t")
+
+
 _SCHEMA_4 = (
     """CREATE TABLE bindings (harness TEXT NOT NULL, session_id TEXT NOT NULL, name TEXT,
     pid INTEGER, evidence TEXT NOT NULL, boot TEXT NOT NULL, generation INTEGER,
