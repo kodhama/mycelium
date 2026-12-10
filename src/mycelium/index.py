@@ -756,7 +756,7 @@ class _Files:
             "outbox": baseline.outbox.to_json(),
             "read_at": baseline.read_at,
         }
-        _write(self.baseline_file, data)
+        _write(self.baseline_file, data, durable=True)
 
     def drop_legacy(self) -> None:
         """Delete the pre-GRO-71 files once baseline.json is committed (OB8)."""
@@ -811,7 +811,8 @@ class _Files:
         entries in one replace; snapshots are written and the unwanted ones
         removed, only once the commit holds their names; the cache is written;
         and the legacy files go. A crash before the commit changes nothing, and
-        one after it leaves the changes in the outbox (a process crash: no fsync)."""
+        one after it leaves the changes in the outbox. The cache's deletion and
+        the commit are fsynced, so this order holds past an OS crash too (D2)."""
         for folder in (self.state, self.snapshot_dir, self.cache.parent):
             _make_dirs(folder)
             if not os.access(folder, os.W_OK | os.X_OK):
@@ -819,6 +820,7 @@ class _Files:
         try:
             with suppress(FileNotFoundError):
                 self.cache.unlink()
+            _sync_folder(self.cache.parent)  # the deletion holds before the commit does
             if baseline != read or not self.baseline_file.exists():
                 self.commit(baseline)
             wanted = {_snapshot_name(home) for home in kept}
@@ -920,16 +922,21 @@ def _load(path: Path) -> Any:
         return None
 
 
-def _write(path: Path, data: Any) -> None:
+def _write(path: Path, data: Any, durable: bool = False) -> None:
     """Replace `path` whole: a reader sees the old file or the new one, never part.
 
     A non-finite number fails before the replace, so mycelium never writes one
-    (OB9), and the failure is reported as IndexUnavailable."""
+    (OB9), and the failure is reported as IndexUnavailable. `durable` fsyncs the
+    new file before the replace and its folder after (GRO-86, D2): a folder
+    fsync that fails is reported too, though the new file is already in place."""
     _make_dirs(path.parent)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "w") as handle:
             json.dump(data, handle, sort_keys=True, allow_nan=False)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         os.replace(temporary, path)
     except BaseException as error:
         with suppress(OSError):
@@ -937,6 +944,22 @@ def _write(path: Path, data: Any) -> None:
         if isinstance(error, ValueError):
             raise IndexUnavailable(f"{path} can't be written: {error}") from None
         raise
+    if durable:
+        try:
+            _sync_folder(path.parent)
+        except OSError as error:
+            raise IndexUnavailable(
+                f"{path} was replaced, but its folder can't be synced: {error}"
+            ) from None
+
+
+def _sync_folder(folder: Path) -> None:
+    """fsync a folder, so the names it holds survive an OS crash."""
+    descriptor = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _make_dirs(folder: Path) -> None:

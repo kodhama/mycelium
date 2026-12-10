@@ -883,10 +883,10 @@ def failing_write(monkeypatch, fails):
     """Make `_write` raise for every path `fails` picks, as a crash would."""
     real = index_module._write
 
-    def write(path, data):
+    def write(path, data, **options):
         if fails(path):
             raise OSError("killed")
-        real(path, data)
+        real(path, data, **options)
 
     monkeypatch.setattr(index_module, "_write", write)
     return real
@@ -1511,3 +1511,92 @@ def test_an_ack_at_or_below_acked_is_a_no_op_whatever_its_time(tree):
     assert index_module.ack(found.paths, 2, 12345.0)  # drops nothing, so nothing to refuse
     assert baseline_file(found).read_bytes() == written
     assert issubclass(index_module.StaleAck, ValueError)
+
+
+# D2 (a): baseline.json is fsynced around its replace, and the cache folder before it.
+
+
+def sync_log(found, monkeypatch, fail=None):
+    """Record each fsync (by what it synced) and each replace, in order.
+
+    `fail` names a step that raises OSError instead: "file" or "state folder"."""
+    log = []
+    real_fsync, real_replace = os.fsync, os.replace
+    folders = {
+        "state folder": found.paths.state / "index",
+        "cache folder": found.paths.cache,
+    }
+
+    def what(descriptor):
+        stat = os.fstat(descriptor)
+        for name, folder in folders.items():
+            if folder.exists() and os.stat(folder).st_ino == stat.st_ino:
+                return name
+        return "file"
+
+    def fsync(descriptor):
+        step = what(descriptor)
+        if step == "cache folder":
+            step += " (cache gone)" if not (found.paths.cache / "index.json").exists() else ""
+        log.append(("fsync", step))
+        if fail is not None and step.startswith(fail):
+            raise OSError("fsync failed")
+        real_fsync(descriptor)
+
+    def replace(source, target):
+        log.append(("replace", Path(target).name))
+        real_replace(source, target)
+
+    monkeypatch.setattr(index_module.os, "fsync", fsync)
+    monkeypatch.setattr(index_module.os, "replace", replace)
+    return log
+
+
+def test_a_rebuild_syncs_the_cache_deletion_then_the_baseline_around_its_replace(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    log = sync_log(found, monkeypatch)
+    refresh(found.paths, read=found.read)
+    assert log[:4] == [
+        ("fsync", "cache folder (cache gone)"),
+        ("fsync", "file"),
+        ("replace", "baseline.json"),
+        ("fsync", "state folder"),
+    ]
+    assert [step for step in log[4:] if step[0] == "fsync"] == []  # snapshots, cache: none
+    assert log[-1] == ("replace", "index.json")
+
+
+def test_an_ack_syncs_the_baseline_around_its_replace(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    log = sync_log(found, monkeypatch)
+    index_module.ack(found.paths, 2, at_of(found, 2))
+    assert log == [("fsync", "file"), ("replace", "baseline.json"), ("fsync", "state folder")]
+
+
+def test_an_fsync_that_fails_before_the_replace_changes_nothing(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    written = baseline_file(found).read_bytes()
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    sync_log(found, monkeypatch, fail="file")
+    with pytest.raises(IndexUnavailable, match="fsync failed"):
+        refresh(found.paths, read=found.read)
+    assert baseline_file(found).read_bytes() == written
+
+
+def test_a_folder_fsync_that_fails_after_the_replace_says_so_and_a_retry_is_a_no_op(
+    tree, monkeypatch
+):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    at = at_of(found, 2)
+    sync_log(found, monkeypatch, fail="state folder")
+    with pytest.raises(IndexUnavailable, match="replaced"):
+        index_module.ack(found.paths, 2, at)
+    assert [entry.seq for entry in pending(found).entries] == [3, 4, 5]  # visible, unsynced
+    written = baseline_file(found).read_bytes()
+    assert index_module.ack(found.paths, 2, at)
+    assert baseline_file(found).read_bytes() == written
