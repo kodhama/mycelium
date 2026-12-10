@@ -86,6 +86,13 @@ decision, and rebuilds the index when any cluster's revision changes.
   (`index.pending`, `index.ack`) it can't rebuild live in state. Damaged hold,
   published-name or outbox records, or a state or cache folder that
   can't be read or written, stop the index with an error, never an empty list.
+- **An ack names the entry it read.** `index.ack(paths, through, at)` takes
+  the `at` that `index.pending` showed for seq `through`. It raises
+  `StaleAck` when the outbox no longer holds that entry, as after a lost or
+  restored `baseline.json`, and the consumer reads `pending` again.
+- **The index never follows a symlink**, on reads as on writes. A symlinked
+  state file or folder stops it with an error. A symlinked cache or snapshot
+  is rebuilt in its place.
 
 ## Who is calling
 
