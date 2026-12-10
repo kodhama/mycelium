@@ -1600,3 +1600,86 @@ def test_a_folder_fsync_that_fails_after_the_replace_says_so_and_a_retry_is_a_no
     written = baseline_file(found).read_bytes()
     assert index_module.ack(found.paths, 2, at)
     assert baseline_file(found).read_bytes() == written
+
+
+# GRO-90 and D4 (a): the index reads none of its files through a symlink.
+
+
+def move_out(found, path):
+    """Move `path` outside the tree and leave a symlink to it in its place."""
+    target = found.root.parent / f"moved-{path.name}"
+    shutil.move(path, target)
+    os.symlink(target, path)
+    return target
+
+
+def test_a_symlinked_baseline_is_refused_and_left_as_it_is(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    target = move_out(found, baseline_file(found))
+    written = target.read_bytes()
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        pending(found)
+    shutil.rmtree(found.paths.cache)
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        refresh(found.paths, read=found.read)
+    assert baseline_file(found).is_symlink()
+    assert target.read_bytes() == written
+
+
+@pytest.mark.parametrize("name", ["holds.json", "published.json"])
+def test_a_symlinked_legacy_file_is_refused(tree, name):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    folder = legacy_state(found)
+    move_out(found, folder / name)
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        pending(found)
+
+
+def test_a_symlinked_state_folder_is_refused_on_read(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    move_out(found, found.paths.state / "index")
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        pending(found)
+
+
+def test_a_symlinked_last_good_folder_is_refused(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    target = move_out(found, found.paths.state / "index" / "last-good")
+    held = sorted(path.name for path in target.iterdir())
+    (found.paths.cache / "index.json").unlink()  # else the cache answers first
+    descriptor = os.open(found.paths.state / "index" / "lock", os.O_RDWR)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)  # a reader without the lock builds in memory
+    try:
+        with pytest.raises(IndexUnavailable, match="symlink"):
+            refresh(found.paths, read=found.read, lock_wait=0.1)
+    finally:
+        os.close(descriptor)
+    assert sorted(path.name for path in target.iterdir()) == held
+
+
+def test_a_symlinked_cache_is_never_served_and_is_replaced(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    cache = found.paths.cache / "index.json"
+    target = move_out(found, cache)  # a cache that matches the current answer
+    written = target.read_bytes()
+    assert refresh(found.paths, read=found.read).rebuilt
+    assert not cache.is_symlink() and cache.exists()
+    assert target.read_bytes() == written
+
+
+def test_a_symlinked_snapshot_is_skipped_and_replaced(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    snapshot = sorted((found.paths.state / "index" / "last-good").glob("*.json"))[0]
+    target = move_out(found, snapshot)
+    written = target.read_bytes()
+    (found.paths.cache / "index.json").unlink()
+    index = refresh(found.paths, read=found.read).index
+    assert index.manager("mq-pm") == "root-lead"
+    assert not snapshot.is_symlink()
+    assert target.read_bytes() == written

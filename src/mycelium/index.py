@@ -26,6 +26,7 @@ A validation failure never makes a name gone; a registered home that is gone,
 or holds no cluster.toml, does.
 """
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -673,7 +674,8 @@ class _Files:
         or (with `newer_than`) from one read later than that time.
 
         A stamp in the future means the clock was set back, so it orders nothing,
-        as in `_rebuild`'s commit guard (GRO-86)."""
+        as in `_rebuild`'s commit guard (GRO-86). A symlinked cache is a miss."""
+        _check_canonical(self.cache.parent)
         data = _load(self.cache)
         if not isinstance(data, dict) or data.get("format") != FORMAT:
             return None
@@ -689,6 +691,9 @@ class _Files:
         return Index(slices, errors, self.baseline().holds)
 
     def snapshots(self) -> dict[str, dict[str, Any]]:
+        """The last-good snapshots. A symlinked one is skipped, and the rebuild
+        writes or removes it in place of the link (GRO-90)."""
+        _check_canonical(self.snapshot_dir)
         found = {}
         # glob reads an unreadable folder as empty, which would drop every fallback.
         try:
@@ -700,12 +705,15 @@ class _Files:
             raise IndexUnavailable(f"{self.snapshot_dir} can't be read: {error}") from None
         for path in paths:
             try:
-                text = path.read_text()
+                text = _read(path).decode()
             except FileNotFoundError:
-                continue  # gone since the glob, or a dangling link: nothing to keep
+                continue  # gone since the glob: nothing to keep
             except UnicodeDecodeError:
                 continue  # damaged: rebuilt from the clusters
-            except OSError as error:  # skipped, it would be deleted as unwanted
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    continue  # a symlink, dangling or not: never followed
+                # skipped, it would be deleted as unwanted
                 raise IndexUnavailable(f"{path} can't be read: {error}") from None
             try:
                 data = json.loads(text)
@@ -719,6 +727,7 @@ class _Files:
         """The holds, the published names and the outbox. A damaged file is
         reported, never read as empty: that would drop holds, let names leave
         without one, or lose changes no consumer has read."""
+        _check_canonical(self.state)
         text = self._bytes(self.baseline_file)
         if text is None:
             legacy = Baseline(self._legacy_holds(), self._legacy_published(), Outbox())
@@ -766,10 +775,14 @@ class _Files:
 
     def _bytes(self, path: Path) -> bytes | None:
         try:
-            return path.read_bytes()  # json decodes it, or calls it damaged
+            return _read(path)  # json decodes it, or calls it damaged
         except FileNotFoundError:
             return None
         except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise IndexUnavailable(
+                    f"{path} is a symlink; mycelium does not follow one"
+                ) from None
             raise IndexUnavailable(f"{path} can't be read: {error}") from None
 
     def _legacy_holds(self) -> dict[str, Hold]:
@@ -916,10 +929,18 @@ def _snapshot_name(home: str) -> str:
 
 
 def _load(path: Path) -> Any:
+    """`path` as JSON, or None when it is missing, damaged or a symlink."""
     try:
-        return json.loads(path.read_text())
+        return json.loads(_read(path))
     except (OSError, ValueError):
         return None
+
+
+def _read(path: Path) -> bytes:
+    """`path`'s bytes, never through a symlink: a link raises OSError (ELOOP)."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as handle:
+        return handle.read()
 
 
 def _write(path: Path, data: Any, durable: bool = False) -> None:
@@ -968,13 +989,7 @@ def _make_dirs(folder: Path) -> None:
     Like the store, the index never follows a symlink below the XDG folder:
     one anywhere in the path, dangling or not, is refused before anything is
     created through it."""
-    existing = folder
-    while not os.path.lexists(existing):
-        existing = existing.parent
-    if existing.resolve() != existing or not existing.is_dir():
-        raise IndexUnavailable(
-            f"{folder} is not canonical (a symlink?); mycelium does not follow one"
-        )
+    existing = _check_canonical(folder)
     missing = []
     while folder != existing:
         missing.append(folder)
@@ -990,3 +1005,16 @@ def _make_dirs(folder: Path) -> None:
             new.chmod(0o700)
         except OSError as error:
             raise IndexUnavailable(f"{new} can't be made owner-only: {error}") from None
+
+
+def _check_canonical(folder: Path) -> Path:
+    """Refuse `folder` when a symlink lies anywhere in its path, dangling or not;
+    return the deepest part of it that exists. Reads check this as writes do."""
+    existing = folder
+    while not os.path.lexists(existing):
+        existing = existing.parent
+    if existing.resolve() != existing or not existing.is_dir():
+        raise IndexUnavailable(
+            f"{folder} is not canonical (a symlink?); mycelium does not follow one"
+        )
+    return existing
