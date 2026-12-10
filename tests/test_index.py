@@ -1344,3 +1344,72 @@ def test_a_change_with_a_field_of_the_wrong_type_is_reported(tree, field, value)
     )
     with pytest.raises(IndexUnavailable, match="baseline.json"):
         pending(found)
+
+
+class Clock:
+    """Stands in for the index's `time` module: a wall clock the test sets."""
+
+    def __init__(self, now):
+        self.now = now
+        self.monotonic = time.monotonic
+        self.sleep = time.sleep
+
+    def time(self):
+        return self.now
+
+
+def test_a_cache_stamped_in_the_future_never_holds_a_refresh(tree):
+    # The clock ran fast when the cache was written, then was set back (GRO-86 Code 1).
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    cache = found.paths.cache / "index.json"
+    data = json.loads(cache.read_text())
+    data["read_at"] = time.time() + 365 * 24 * 3600
+    cache.write_text(json.dumps(data))
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    later = refresh(found.paths, read=found.read)
+    assert later.rebuilt
+    assert later.index.manager("t-qa") == "t-lead"
+
+
+def test_a_cache_stamped_at_the_waiters_own_reading_is_not_taken(tree, monkeypatch):
+    # The lower bound stays strict: a cache read when the waiter read orders nothing.
+    clock = Clock(5000.0)
+    monkeypatch.setattr(index_module, "time", clock)
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    later = refresh(found.paths, read=found.read)
+    assert later.rebuilt
+    assert later.index.manager("t-qa") == "t-lead"
+
+
+def test_the_older_answer_window_the_cache_bound_opens_heals_at_the_next_refresh(tree, monkeypatch):
+    # D1 (a): a winner commits and writes its cache while a waiter holds an older
+    # reading, and the clock is then set back below the winner's stamp. The waiter
+    # can't take that cache, so it commits its older view; the next refresh undoes it.
+    clock = Clock(10000.0)
+    monkeypatch.setattr(index_module, "time", clock)
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+
+    def read_then_lose_to_a_winner_then_step_back():
+        old = found.read()
+        clock.now = 20000.0
+        shutil.rmtree(found.root / "hq/mq/repos/engine")
+        refresh(found.paths, read=found.read)  # the winner: commits, writes its cache
+        clock.now = 15000.0  # set back below the winner's stamp
+        return old
+
+    late = refresh(found.paths, read=read_then_lose_to_a_winner_then_step_back)
+    assert late.rebuilt
+    assert late.index.hold("ex-engine-lead-427") is None  # the older view, committed
+    healed = refresh(found.paths, read=found.read)
+    hold = healed.index.hold("ex-engine-lead-427")
+    assert (hold.removed_at, hold.told) == (15000.0, ())  # re-made from the set-back clock
+    queued = pending(found)
+    engine = [
+        entry.change.kind for entry in queued.entries if entry.change.name == "ex-engine-lead-427"
+    ]
+    assert engine == ["added", "held", "added", "held"]
+    assert [entry.seq for entry in queued.entries] == list(range(1, queued.next))

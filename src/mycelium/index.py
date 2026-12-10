@@ -653,12 +653,15 @@ class _Files:
 
     def cached(self, key, newer_than: float | None = None) -> Index | None:
         """The cached index, when it was built from this answer of the helper's,
-        or (with `newer_than`) from one read later than that time."""
+        or (with `newer_than`) from one read later than that time.
+
+        A stamp in the future means the clock was set back, so it orders nothing,
+        as in `_rebuild`'s commit guard (GRO-86)."""
         data = _load(self.cache)
         if not isinstance(data, dict) or data.get("format") != FORMAT:
             return None
         later = newer_than is not None and _is_number(data.get("read_at"))
-        if data.get("key") != key and not (later and data["read_at"] > newer_than):
+        if data.get("key") != key and not (later and newer_than < data["read_at"] <= time.time()):
             return None
         try:
             slices = {name: Slice.from_json(item) for name, item in data["slices"].items()}
