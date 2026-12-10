@@ -190,8 +190,7 @@ class Outbox:
         if not changes:
             return self
         added = tuple(Entry(self.next + i, at, change) for i, change in enumerate(changes))
-        # A limit of 0 keeps nothing, which a [-0:] slice would get wrong.
-        kept = (self.entries + added)[-OUTBOX_LIMIT:] if OUTBOX_LIMIT > 0 else ()
+        kept = (self.entries + added)[-OUTBOX_LIMIT:]  # OUTBOX_LIMIT is never 0
         return Outbox(kept, self.next + len(changes), self.acked)
 
 

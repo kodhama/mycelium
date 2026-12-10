@@ -1306,3 +1306,41 @@ def test_a_missing_read_at_is_none_and_a_damaged_one_is_reported(tree, read_at):
     else:
         with pytest.raises(IndexUnavailable, match="baseline.json"):
             refresh(found.paths, read=found.read)
+
+
+# GRO-86 and GRO-90: index follow-ups (hub plan 2026-12-10-gro-86-index-follow-ups.md).
+
+
+def test_write_refuses_a_non_finite_number_and_leaves_the_file_as_it_was(tmp_path):
+    folder = tmp_path.resolve()
+    target = folder / "data.json"
+    target.write_text('{"kept": 1}')
+    with pytest.raises(IndexUnavailable, match="can't be written"):
+        index_module._write(target, {"value": math.nan})
+    assert target.read_text() == '{"kept": 1}'
+    assert [path.name for path in folder.iterdir()] == ["data.json"]  # no temporary left
+
+
+def test_an_ack_whose_commit_fails_changes_nothing(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    before = pending(found)
+    failing_write(monkeypatch, lambda path: path.name == "baseline.json")
+    with pytest.raises(IndexUnavailable, match="killed"):
+        index_module.ack(found.paths, 3)
+    assert pending(found) == before
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("name", 7), ("old", 7), ("new", ["t-lead"]), ("old_known", None), ("new_known", "yes")],
+)
+def test_a_change_with_a_field_of_the_wrong_type_is_reported(tree, field, value):
+    # An unknown kind is pinned by _damage_entry above.
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    rewrite_baseline(
+        found, lambda data: data["outbox"]["entries"][0]["change"].update({field: value})
+    )
+    with pytest.raises(IndexUnavailable, match="baseline.json"):
+        pending(found)
