@@ -51,7 +51,7 @@ LOCK_WAIT_SECONDS = 1.0
 FORMAT = 1  # of the cache and snapshot files, and of the legacy hold and published files
 BASELINE_FORMAT = 2  # of baseline.json: holds, published names and the outbox
 # The outbox drops its oldest entries past this, and says how many in `lost`.
-OUTBOX_LIMIT = 1000
+OUTBOX_LIMIT = 1000  # at least 1: `Outbox.appended` keeps the last OUTBOX_LIMIT
 CHANGE_KINDS = ("added", "held", "manager")
 
 HAND_EDITED = (
@@ -195,7 +195,7 @@ class Outbox:
         if not changes:
             return self
         added = tuple(Entry(self.next + i, at, change) for i, change in enumerate(changes))
-        kept = (self.entries + added)[-OUTBOX_LIMIT:]  # OUTBOX_LIMIT is never 0
+        kept = (self.entries + added)[-OUTBOX_LIMIT:]
         return Outbox(kept, self.next + len(changes), self.acked)
 
 
@@ -674,7 +674,8 @@ class _Files:
         or (with `newer_than`) from one read later than that time.
 
         A stamp in the future means the clock was set back, so it orders nothing,
-        as in `_rebuild`'s commit guard (GRO-86). A symlinked cache is a miss."""
+        as in `_rebuild`'s commit guard (GRO-86). A symlinked cache file is a miss,
+        and a symlinked cache folder is refused."""
         _check_canonical(self.cache.parent)
         data = _load(self.cache)
         if not isinstance(data, dict) or data.get("format") != FORMAT:
@@ -710,10 +711,9 @@ class _Files:
                 continue  # gone since the glob: nothing to keep
             except UnicodeDecodeError:
                 continue  # damaged: rebuilt from the clusters
-            except OSError as error:
+            except OSError as error:  # unread, it would be deleted as unwanted
                 if error.errno == errno.ELOOP:
                     continue  # a symlink, dangling or not: never followed
-                # skipped, it would be deleted as unwanted
                 raise IndexUnavailable(f"{path} can't be read: {error}") from None
             try:
                 data = json.loads(text)
@@ -833,8 +833,8 @@ class _Files:
         try:
             with suppress(FileNotFoundError):
                 self.cache.unlink()
-            _sync_folder(self.cache.parent)  # the deletion holds before the commit does
             if baseline != read or not self.baseline_file.exists():
+                _sync_folder(self.cache.parent)  # the deletion holds before the commit does
                 self.commit(baseline)
             wanted = {_snapshot_name(home) for home in kept}
             for home, data in kept.items():

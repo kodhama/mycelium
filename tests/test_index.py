@@ -1443,8 +1443,9 @@ def test_an_ack_from_before_a_lost_baseline_is_refused(tree):
     refresh(found.paths, read=found.read, now=2000.0)  # seqs start again at 1
     regrown = pending(found)
     assert [entry.seq for entry in regrown.entries] == [1]
-    with pytest.raises(index_module.StaleAck):
+    with pytest.raises(index_module.StaleAck):  # a ValueError, as ack always raised
         index_module.ack(found.paths, 1, read)
+    assert issubclass(index_module.StaleAck, ValueError)
     with pytest.raises(index_module.StaleAck):  # past the last seq: stale, not a misuse
         index_module.ack(found.paths, 3, read)
     assert pending(found) == regrown
@@ -1510,7 +1511,6 @@ def test_an_ack_at_or_below_acked_is_a_no_op_whatever_its_time(tree):
     written = baseline_file(found).read_bytes()
     assert index_module.ack(found.paths, 2, 12345.0)  # drops nothing, so nothing to refuse
     assert baseline_file(found).read_bytes() == written
-    assert issubclass(index_module.StaleAck, ValueError)
 
 
 # D2 (a): baseline.json is fsynced around its replace, and the cache folder before it.
@@ -1530,7 +1530,7 @@ def sync_log(found, monkeypatch, fail=None):
     def what(descriptor):
         stat = os.fstat(descriptor)
         for name, folder in folders.items():
-            if folder.exists() and os.stat(folder).st_ino == stat.st_ino:
+            if folder.exists() and os.path.samestat(os.stat(folder), stat):
                 return name
         return "file"
 
