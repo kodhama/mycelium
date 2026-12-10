@@ -39,6 +39,11 @@ def pending(found):
     return index_module.pending(found.paths)
 
 
+def at_of(found, seq):
+    """The `at` of the pending entry at `seq`, as a consumer that read it would ack it."""
+    return {entry.seq: entry.at for entry in pending(found).entries}.get(seq)
+
+
 def test_unchanged_revisions_read_the_cache_without_rebuilding(tree):
     found = tree("org")
     first = refresh(found.paths, read=found.read)
@@ -980,10 +985,10 @@ def test_draining_twice_loses_nothing_and_seqs_only_grow(tree):
     found = tree("internal-reports")
     refresh(found.paths, read=found.read)
     assert pending(found) == pending(found)
-    assert index_module.ack(found.paths, 3)
+    assert index_module.ack(found.paths, 3, at_of(found, 3))
     written = baseline_file(found).read_bytes()
-    assert index_module.ack(found.paths, 3)  # a no-op that writes nothing
-    assert index_module.ack(found.paths, 1)
+    assert index_module.ack(found.paths, 3, at_of(found, 3))  # a no-op that writes nothing
+    assert index_module.ack(found.paths, 1, at_of(found, 1))
     assert baseline_file(found).read_bytes() == written
     assert [entry.seq for entry in pending(found).entries] == [4, 5]
     assert pending(found).lost == 0
@@ -992,8 +997,8 @@ def test_draining_twice_loses_nothing_and_seqs_only_grow(tree):
     refresh(found.paths, read=found.read)
     assert [entry.seq for entry in pending(found).entries] == [4, 5, 6]
     with pytest.raises(ValueError):
-        index_module.ack(found.paths, 7)
-    assert index_module.ack(found.paths, 6)
+        index_module.ack(found.paths, 7, at_of(found, 7))
+    assert index_module.ack(found.paths, 6, at_of(found, 6))
     assert pending(found).entries == ()
     found.toml("hq/team").write_text(original)  # sealed as it was
     refresh(found.paths, read=found.read)
@@ -1007,7 +1012,7 @@ def test_an_ack_that_cant_take_the_lock_changes_nothing(tree):
     descriptor = os.open(found.paths.state / "index" / "lock", os.O_RDWR)
     fcntl.flock(descriptor, fcntl.LOCK_EX)
     try:
-        assert index_module.ack(found.paths, 2, lock_wait=0.1) is False
+        assert index_module.ack(found.paths, 2, at_of(found, 2), lock_wait=0.1) is False
     finally:
         os.close(descriptor)
     assert baseline_file(found).read_bytes() == written
@@ -1272,8 +1277,9 @@ def test_an_ack_rereads_the_baseline_under_the_lock(tree, monkeypatch):
             refresh(found.paths, read=found.read)
         return real(self, wait)
 
+    at = at_of(found, 5)
     monkeypatch.setattr(index_module._Files, "locked", a_rebuild_commits_first)
-    assert index_module.ack(found.paths, 5)
+    assert index_module.ack(found.paths, 5, at)
     assert changes_of(found) == [Change("manager", "t-qa", old="t-dev", new="t-lead")]
 
 
@@ -1327,7 +1333,7 @@ def test_an_ack_whose_commit_fails_changes_nothing(tree, monkeypatch):
     before = pending(found)
     failing_write(monkeypatch, lambda path: path.name == "baseline.json")
     with pytest.raises(IndexUnavailable, match="killed"):
-        index_module.ack(found.paths, 3)
+        index_module.ack(found.paths, 3, at_of(found, 3))
     assert pending(found) == before
 
 
@@ -1413,3 +1419,95 @@ def test_the_older_answer_window_the_cache_bound_opens_heals_at_the_next_refresh
     ]
     assert engine == ["added", "held", "added", "held"]
     assert [entry.seq for entry in queued.entries] == list(range(1, queued.next))
+
+
+# D5 (b): an ack names the entry it read by its `at`, so a stale ack is refused.
+
+
+def test_entries_from_two_refreshes_carry_distinct_times(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read)
+    first, last = pending(found).entries[0], pending(found).entries[-1]
+    assert first.at < last.at  # `at` is each refresh's own clock reading
+
+
+def test_an_ack_from_before_a_lost_baseline_is_refused(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read, now=1000.0)
+    read = at_of(found, 1)
+    baseline_file(found).unlink()
+    shutil.rmtree(found.paths.cache)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read, now=2000.0)  # seqs start again at 1
+    regrown = pending(found)
+    assert [entry.seq for entry in regrown.entries] == [1]
+    with pytest.raises(index_module.StaleAck):
+        index_module.ack(found.paths, 1, read)
+    with pytest.raises(index_module.StaleAck):  # past the last seq: stale, not a misuse
+        index_module.ack(found.paths, 3, read)
+    assert pending(found) == regrown
+
+
+def test_an_ack_from_before_a_reverted_baseline_is_refused(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read, now=1000.0)
+    older = baseline_file(found).read_bytes()
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read, now=2000.0)
+    read = at_of(found, 6)
+    baseline_file(found).write_bytes(older)  # power loss: the older copy comes back
+    shutil.rmtree(found.paths.cache)
+    refresh(found.paths, read=found.read, now=3000.0)  # seq 6 again, a new entry
+    regrown = pending(found)
+    assert regrown.entries[-1].seq == 6 and regrown.entries[-1].at == 3000.0
+    with pytest.raises(index_module.StaleAck):
+        index_module.ack(found.paths, 6, read)
+    assert pending(found) == regrown
+
+
+def test_an_ack_of_an_entry_the_limit_dropped_is_refused(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    read = at_of(found, 2)
+    monkeypatch.setattr(index_module, "OUTBOX_LIMIT", 3)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read)
+    assert [entry.seq for entry in pending(found).entries] == [4, 5, 6]
+    with pytest.raises(index_module.StaleAck):
+        index_module.ack(found.paths, 2, read)
+    assert pending(found).lost == 3  # re-read: it counts seq 1 and 2, already read, too
+
+
+def test_an_ack_refused_under_the_lock_commits_nothing(tree, monkeypatch):
+    # The baseline is lost and regrown between ack's first read and its lock.
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read, now=1000.0)
+    read = at_of(found, 3)
+    real = index_module._Files.locked
+    lost = []
+
+    def the_baseline_is_lost_first(self, wait):
+        if not lost:
+            lost.append(True)
+            baseline_file(found).unlink()
+            shutil.rmtree(found.paths.cache)
+            found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+            refresh(found.paths, read=found.read, now=2000.0)
+        return real(self, wait)
+
+    monkeypatch.setattr(index_module._Files, "locked", the_baseline_is_lost_first)
+    with pytest.raises(index_module.StaleAck):
+        index_module.ack(found.paths, 3, read)
+    assert changes_of(found) == [Change("manager", "t-qa", old="t-dev", new="t-lead")]
+
+
+def test_an_ack_at_or_below_acked_is_a_no_op_whatever_its_time(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    assert index_module.ack(found.paths, 3, at_of(found, 3))
+    written = baseline_file(found).read_bytes()
+    assert index_module.ack(found.paths, 2, 12345.0)  # drops nothing, so nothing to refuse
+    assert baseline_file(found).read_bytes() == written
+    assert issubclass(index_module.StaleAck, ValueError)

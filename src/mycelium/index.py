@@ -65,6 +65,10 @@ class IndexUnavailable(Exception):
     mycelium's state or cache folder should be."""
 
 
+class StaleAck(ValueError):
+    """An ack of an entry the outbox no longer holds as the consumer read it."""
+
+
 @dataclass(frozen=True)
 class Hold:
     """A name that left every cluster (KTD7)."""
@@ -291,21 +295,24 @@ def pending(paths: Paths) -> Outbox:
     return _Files(paths).baseline().outbox
 
 
-def ack(paths: Paths, through: int, lock_wait: float = LOCK_WAIT_SECONDS) -> bool:
-    """Drop the outbox's entries up to and including seq `through`.
+def ack(paths: Paths, through: int, at: float, lock_wait: float = LOCK_WAIT_SECONDS) -> bool:
+    """Drop the outbox's entries up to and including seq `through`, whose `at` was read as `at`.
 
     Acking at or below what is already acked does nothing and returns True. It
     returns False, changing nothing, when the rebuild lock isn't taken within
-    `lock_wait`. Raises ValueError past the last seq given out, and
-    IndexUnavailable when the index's state can't be used."""
+    `lock_wait`. Raises StaleAck when the outbox no longer holds the entry the
+    consumer read at `through` (the baseline was lost or replaced since, or the
+    limit dropped it): the consumer reads `pending` again. Raises ValueError for
+    a seq that isn't a whole number, and IndexUnavailable when the index's state
+    can't be used."""
     files = _Files(paths)
-    if not _acks(files.baseline().outbox, through):
+    if not _acks(files.baseline().outbox, through, at):
         return True
     with files.locked(lock_wait) as held:
         if not held:
             return False
         state = files.baseline()  # a rebuild may have run since the first read
-        if not _acks(state.outbox, through):
+        if not _acks(state.outbox, through, at):
             return True
         entries = tuple(entry for entry in state.outbox.entries if entry.seq > through)
         outbox = Outbox(entries, state.outbox.next, through)
@@ -317,11 +324,21 @@ def ack(paths: Paths, through: int, lock_wait: float = LOCK_WAIT_SECONDS) -> boo
     return True
 
 
-def _acks(outbox: Outbox, through: int) -> bool:
-    """Whether acking `through` changes `outbox`; raises ValueError past its last seq."""
-    if not _is_int(through) or through > outbox.next - 1:
-        raise ValueError(f"seq {through!r} was never given out (the last is {outbox.next - 1})")
-    return through > outbox.acked
+def _acks(outbox: Outbox, through: int, at: float) -> bool:
+    """Whether acking `through` changes `outbox`.
+
+    The entry at `through` must be the one the consumer read: a seq is never
+    reused within one outbox, but a lost or older baseline gives seqs out again,
+    each with its own refresh's `at` (GRO-86, D5)."""
+    if not _is_int(through):
+        raise ValueError(f"seq {through!r} isn't a whole number")
+    if through <= outbox.acked:
+        return False
+    if not any(entry.seq == through and entry.at == at for entry in outbox.entries):
+        raise StaleAck(
+            f"the outbox no longer holds seq {through} as read at {at!r}; read pending again"
+        )
+    return True
 
 
 def _distinct(records: list[clusters.ClusterRecord]) -> list[clusters.ClusterRecord]:
