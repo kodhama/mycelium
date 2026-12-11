@@ -1672,6 +1672,25 @@ def test_a_symlinked_cache_is_never_served_and_is_replaced(tree):
     assert target.read_bytes() == written
 
 
+def test_a_symlinked_cache_folder_is_refused_and_left_as_it_is(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    target = move_out(found, found.paths.cache)  # its index.json matches the current answer
+    written = (target / "index.json").read_bytes()
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        refresh(found.paths, read=found.read)
+    assert (target / "index.json").read_bytes() == written
+
+
+def test_a_symlink_loop_in_the_state_folder_is_refused_on_reads(tree):
+    found = tree("org")
+    found.paths.state.mkdir(parents=True, exist_ok=True)
+    loop = found.paths.state / "index"
+    os.symlink(loop, loop)  # resolve() raises RuntimeError here on Python 3.11
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        index_module.pending(found.paths)
+
+
 def test_a_symlinked_snapshot_is_skipped_and_replaced(tree):
     found = tree("org")
     refresh(found.paths, read=found.read)

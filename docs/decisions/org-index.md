@@ -294,7 +294,10 @@ stamp blocks less than it says, but still holds refreshes"; the 2026-12-02
 known limit that an ack from before a lost baseline can drop new entries; the
 2026-12-02 known limit that files are replaced without an fsync; and, in the
 2026-12-02 drain bullet, `index.ack(paths, through)` and "raises `ValueError`
-past the last seq". The 2026-12-02 advice to key on `(seq, at)` and the
+past the last seq"; and the 2026-11-01 line "A caller holding an older answer
+uses a newer cache rather than overwrite it" (in "Where the files live"), which
+no longer holds when the clock is set back below the newer cache's stamp (D1 a,
+below). The 2026-12-02 advice to key on `(seq, at)` and the
 2026-12-03 drainer's-cursor rule stand.
 
 - **A cache stamped in the future no longer holds refreshes (D1 a).** A
@@ -326,8 +329,11 @@ past the last seq". The 2026-12-02 advice to key on `(seq, at)` and the
 - **baseline.json is fsynced (D2 a).** The commit fsyncs the new file before its
   replace, and its folder after. A rebuild also fsyncs the cache folder after
   deleting the cache, before the commit. The order above (OB2) now holds past an
-  OS crash. Snapshots and the cache are not synced: each is rebuilt from the
-  clusters. As in the store, there's no `F_FULLFSYNC`, and power loss is not a
+  OS crash. Snapshots and the cache are not synced. The cache is rebuilt from
+  the clusters, and so is a snapshot while its cluster validates. A snapshot an
+  OS crash rolls back or damages leaves a cluster that fails afterwards with an
+  older last-good view, or none: its names stay routable, with their manager
+  unknown. As in the store, there's no `F_FULLFSYNC`, and power loss is not a
   goal. A folder fsync that fails after the replace raises `IndexUnavailable`
   saying the file was replaced. The retried ack is then a no-op.
 - **No symlinks on reads (GRO-90, D4 a).** The index opens its files with
@@ -335,8 +341,12 @@ past the last seq". The 2026-12-02 advice to key on `(seq, at)` and the
   that folder as writes already did. A symlinked `baseline.json`,
   `holds.json` or `published.json` is refused with `IndexUnavailable`, and so is
   a symlinked folder. A symlinked cache is a miss, and a symlinked snapshot is
-  skipped. The rebuild replaces either with a plain file, and the link's
-  target is never written. "Like the store, the index refuses a symlink below
+  skipped. The rebuild replaces either with a plain file, or, for a cluster
+  that fails or reads stale, removes the snapshot link, so that cluster has no
+  fallback until it validates again. The link's target is never written. A
+  symlink loop is refused like any other link, on Python 3.11 as on 3.13. As
+  in the store, these checks catch a misconfiguration, not a same-user race: a
+  folder swapped for a link between the check and the open is followed. "Like the store, the index refuses a symlink below
   the XDG folder" (the 2026-11-01 decision) now holds for reads too.
 - **Cluster and revision on outbox entries are deferred to hub U6 (D3 a).**
   GRO-53, which consumes them, carries the need. Entries written before then

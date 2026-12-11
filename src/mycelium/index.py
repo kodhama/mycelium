@@ -292,7 +292,8 @@ def pending(paths: Paths) -> Outbox:
     """The changes rebuilds made that no consumer has acked, read without the lock.
 
     Delivery is at least once: a consumer that dies before it acks reads the same
-    entries again, so it keys what it does on `seq`. Raises IndexUnavailable."""
+    entries again, so it keys what it does on `(seq, at)`: a seq can come back after a
+    lost or restored baseline. Raises IndexUnavailable."""
     return _Files(paths).baseline().outbox
 
 
@@ -1013,7 +1014,11 @@ def _check_canonical(folder: Path) -> Path:
     existing = folder
     while not os.path.lexists(existing):
         existing = existing.parent
-    if existing.resolve() != existing or not existing.is_dir():
+    try:
+        canonical = existing.resolve() == existing and existing.is_dir()
+    except (OSError, RuntimeError):  # Python 3.11 raises RuntimeError on a symlink loop
+        canonical = False
+    if not canonical:
         raise IndexUnavailable(
             f"{folder} is not canonical (a symlink?); mycelium does not follow one"
         )

@@ -91,8 +91,10 @@ decision, and rebuilds the index when any cluster's revision changes.
   `StaleAck` when the outbox no longer holds that entry, as after a lost or
   restored `baseline.json`, and the consumer reads `pending` again.
 - **The index never follows a symlink**, on reads as on writes. A symlinked
-  state file or folder stops it with an error. A symlinked cache or snapshot
-  is rebuilt in its place.
+  state file, or a symlinked state or cache folder, stops it with an error. A
+  symlinked cache file is rebuilt in its place. A symlinked snapshot is never
+  read: it is rebuilt in its place, or removed when its cluster is failing. As
+  for the store, this catches a misconfiguration, not a same-user race.
 
 ## Who is calling
 
