@@ -284,3 +284,73 @@ written above.
   `next`, `acked`, the entries, and a computed `lost`, the count of changes
   past `acked` that were dropped at the limit unread. Each entry's `at` is the
   time of the refresh that appended it.
+
+**2026-12-10 entry: index follow-ups (GRO-86) and no symlinks on reads
+(GRO-90).** Hub plan `areas/agent-comms/plans/2026-12-10-gro-86-index-follow-ups.md`
+at hq `d016977`, with the lead's rulings in GRO-86 comment `097576f2` (D1 to
+D5 below). GRO-90 was ruled in its comment `abea9aad`. The entries above stay
+as written. This one supersedes, by name: the 2026-12-03 correction "A future
+stamp blocks less than it says, but still holds refreshes"; the 2026-12-02
+known limit that an ack from before a lost baseline can drop new entries; the
+2026-12-02 known limit that files are replaced without an fsync; and, in the
+2026-12-02 drain bullet, `index.ack(paths, through)` and "raises `ValueError`
+past the last seq"; and the 2026-11-01 line "A caller holding an older answer
+uses a newer cache rather than overwrite it" (in "Where the files live"), which
+no longer holds when the clock is set back below the newer cache's stamp (D1 a,
+below). The 2026-12-02 advice to key on `(seq, at)` and the
+2026-12-03 drainer's-cursor rule stand.
+
+- **A cache stamped in the future no longer holds refreshes (D1 a).** A
+  waiter takes another answer's cache only when its `read_at` is after the
+  waiter's own reading and not after now, the rule the commit guard already
+  follows. This reopens one window, as GRO-86 warned. Say a winner commits and
+  writes its cache while a waiter holds an older reading, and the clock is then
+  set back below the winner's stamp. The waiter can't take that cache, so it
+  commits its older view. The next refresh undoes it with a reverse pair of
+  changes. A hold the winner made comes back with its removal time re-stamped
+  from the set-back clock and its `told` cleared, and until that refresh the
+  name reads as published. The lock timeout doesn't bound the waiter's
+  reading: one suspended before it asks for the lock can hold any age. Pinned
+  by `test_the_older_answer_window_the_cache_bound_opens_heals_at_the_next_refresh`.
+- **An ack names the entry it read (D5 b).** `index.ack(paths, through, at)`
+  takes the `at` of the entry at `through` as `pending` showed it. It raises
+  `StaleAck`, a `ValueError`, when the outbox no longer holds that entry with
+  that `at`: the baseline was lost, or an older copy came back, and the seq
+  was given out again with a new `at`, or the limit dropped it. This is also
+  what an ack past the last seq now raises. A consumer reads `pending` again.
+  An ack at or below `acked` still does nothing, whatever its `at`. Nothing new
+  is stored, and `BASELINE_FORMAT` stays 2. After a refusal for a dropped entry,
+  `lost` also counts entries the consumer had already read. Its `(seq, at)` key
+  tells them apart.
+- **When `at` can collide.** `at` is the `now` of the refresh that appended the
+  entry: the wall clock, unless the caller passes `now`. Two refreshes given the
+  same `now` append entries with the same `at`, and an ack can't tell a
+  regrown seq from the original. The CLI passes none.
+- **baseline.json is fsynced (D2 a).** The commit fsyncs the new file before its
+  replace, and its folder after. A rebuild also fsyncs the cache folder after
+  deleting the cache, before the commit. The order above (OB2) now holds past an
+  OS crash. Snapshots and the cache are not synced. The cache is rebuilt from
+  the clusters, and so is a snapshot while its cluster validates. A snapshot an
+  OS crash rolls back or damages leaves a cluster that fails afterwards with an
+  older last-good view, or none: its names stay routable, with their manager
+  unknown. As in the store, there's no `F_FULLFSYNC`, and power loss is not a
+  goal. A folder fsync that fails after the replace raises `IndexUnavailable`
+  saying the file was replaced. The retried ack is then a no-op.
+- **No symlinks on reads (GRO-90, D4 a).** The index opens its files with
+  `O_NOFOLLOW`. Before it reads the state, last-good or cache folder, it checks
+  that folder as writes already did. A symlinked `baseline.json`,
+  `holds.json` or `published.json` is refused with `IndexUnavailable`, and so is
+  a symlinked folder. A symlinked cache is a miss, and a symlinked snapshot is
+  skipped. The rebuild replaces either with a plain file, or, for a cluster
+  that fails or reads stale, removes the snapshot link, so that cluster has no
+  fallback until it validates again. The link's target is never written. A
+  symlink loop is refused like any other link, on Python 3.11 as on 3.13. As
+  in the store, these checks catch a misconfiguration, not a same-user race: a
+  folder swapped for a link between the check and the open is followed. "Like the store, the index refuses a symlink below
+  the XDG folder" (the 2026-11-01 decision) now holds for reads too.
+- **Cluster and revision on outbox entries are deferred to hub U6 (D3 a).**
+  GRO-53, which consumes them, carries the need. Entries written before then
+  lack both fields.
+- **GRO-86's test gaps are pinned:** `_write`'s refusal of a non-finite number,
+  an ack whose commit fails, and each type check in a change's record. The
+  `OUTBOX_LIMIT > 0` guard, dead in production, is gone.

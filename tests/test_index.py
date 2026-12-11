@@ -39,6 +39,11 @@ def pending(found):
     return index_module.pending(found.paths)
 
 
+def at_of(found, seq):
+    """The `at` of the pending entry at `seq`, as a consumer that read it would ack it."""
+    return {entry.seq: entry.at for entry in pending(found).entries}.get(seq)
+
+
 def test_unchanged_revisions_read_the_cache_without_rebuilding(tree):
     found = tree("org")
     first = refresh(found.paths, read=found.read)
@@ -878,10 +883,10 @@ def failing_write(monkeypatch, fails):
     """Make `_write` raise for every path `fails` picks, as a crash would."""
     real = index_module._write
 
-    def write(path, data):
+    def write(path, data, **options):
         if fails(path):
             raise OSError("killed")
-        real(path, data)
+        real(path, data, **options)
 
     monkeypatch.setattr(index_module, "_write", write)
     return real
@@ -980,10 +985,10 @@ def test_draining_twice_loses_nothing_and_seqs_only_grow(tree):
     found = tree("internal-reports")
     refresh(found.paths, read=found.read)
     assert pending(found) == pending(found)
-    assert index_module.ack(found.paths, 3)
+    assert index_module.ack(found.paths, 3, at_of(found, 3))
     written = baseline_file(found).read_bytes()
-    assert index_module.ack(found.paths, 3)  # a no-op that writes nothing
-    assert index_module.ack(found.paths, 1)
+    assert index_module.ack(found.paths, 3, at_of(found, 3))  # a no-op that writes nothing
+    assert index_module.ack(found.paths, 1, at_of(found, 1))
     assert baseline_file(found).read_bytes() == written
     assert [entry.seq for entry in pending(found).entries] == [4, 5]
     assert pending(found).lost == 0
@@ -992,8 +997,8 @@ def test_draining_twice_loses_nothing_and_seqs_only_grow(tree):
     refresh(found.paths, read=found.read)
     assert [entry.seq for entry in pending(found).entries] == [4, 5, 6]
     with pytest.raises(ValueError):
-        index_module.ack(found.paths, 7)
-    assert index_module.ack(found.paths, 6)
+        index_module.ack(found.paths, 7, at_of(found, 7))
+    assert index_module.ack(found.paths, 6, at_of(found, 6))
     assert pending(found).entries == ()
     found.toml("hq/team").write_text(original)  # sealed as it was
     refresh(found.paths, read=found.read)
@@ -1007,7 +1012,7 @@ def test_an_ack_that_cant_take_the_lock_changes_nothing(tree):
     descriptor = os.open(found.paths.state / "index" / "lock", os.O_RDWR)
     fcntl.flock(descriptor, fcntl.LOCK_EX)
     try:
-        assert index_module.ack(found.paths, 2, lock_wait=0.1) is False
+        assert index_module.ack(found.paths, 2, at_of(found, 2), lock_wait=0.1) is False
     finally:
         os.close(descriptor)
     assert baseline_file(found).read_bytes() == written
@@ -1272,8 +1277,9 @@ def test_an_ack_rereads_the_baseline_under_the_lock(tree, monkeypatch):
             refresh(found.paths, read=found.read)
         return real(self, wait)
 
+    at = at_of(found, 5)
     monkeypatch.setattr(index_module._Files, "locked", a_rebuild_commits_first)
-    assert index_module.ack(found.paths, 5)
+    assert index_module.ack(found.paths, 5, at)
     assert changes_of(found) == [Change("manager", "t-qa", old="t-dev", new="t-lead")]
 
 
@@ -1306,3 +1312,393 @@ def test_a_missing_read_at_is_none_and_a_damaged_one_is_reported(tree, read_at):
     else:
         with pytest.raises(IndexUnavailable, match="baseline.json"):
             refresh(found.paths, read=found.read)
+
+
+# GRO-86 and GRO-90: index follow-ups (hub plan 2026-12-10-gro-86-index-follow-ups.md).
+
+
+def test_write_refuses_a_non_finite_number_and_leaves_the_file_as_it_was(tmp_path):
+    folder = tmp_path.resolve()
+    target = folder / "data.json"
+    target.write_text('{"kept": 1}')
+    with pytest.raises(IndexUnavailable, match="can't be written"):
+        index_module._write(target, {"value": math.nan})
+    assert target.read_text() == '{"kept": 1}'
+    assert [path.name for path in folder.iterdir()] == ["data.json"]  # no temporary left
+
+
+def test_an_ack_whose_commit_fails_changes_nothing(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    before = pending(found)
+    failing_write(monkeypatch, lambda path: path.name == "baseline.json")
+    with pytest.raises(IndexUnavailable, match="killed"):
+        index_module.ack(found.paths, 3, at_of(found, 3))
+    assert pending(found) == before
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("name", 7), ("old", 7), ("new", ["t-lead"]), ("old_known", None), ("new_known", "yes")],
+)
+def test_a_change_with_a_field_of_the_wrong_type_is_reported(tree, field, value):
+    # An unknown kind is pinned by _damage_entry above.
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    rewrite_baseline(
+        found, lambda data: data["outbox"]["entries"][0]["change"].update({field: value})
+    )
+    with pytest.raises(IndexUnavailable, match="baseline.json"):
+        pending(found)
+
+
+class Clock:
+    """Stands in for the index's `time` module: a wall clock the test sets."""
+
+    def __init__(self, now):
+        self.now = now
+        self.monotonic = time.monotonic
+        self.sleep = time.sleep
+
+    def time(self):
+        return self.now
+
+
+def test_a_cache_stamped_in_the_future_never_holds_a_refresh(tree):
+    # The clock ran fast when the cache was written, then was set back (GRO-86 Code 1).
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    cache = found.paths.cache / "index.json"
+    data = json.loads(cache.read_text())
+    data["read_at"] = time.time() + 365 * 24 * 3600
+    cache.write_text(json.dumps(data))
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    later = refresh(found.paths, read=found.read)
+    assert later.rebuilt
+    assert later.index.manager("t-qa") == "t-lead"
+
+
+def test_a_cache_stamped_at_the_waiters_own_reading_is_not_taken(tree, monkeypatch):
+    # The lower bound stays strict: a cache read when the waiter read orders nothing.
+    clock = Clock(5000.0)
+    monkeypatch.setattr(index_module, "time", clock)
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    later = refresh(found.paths, read=found.read)
+    assert later.rebuilt
+    assert later.index.manager("t-qa") == "t-lead"
+
+
+def test_the_older_answer_window_the_cache_bound_opens_heals_at_the_next_refresh(tree, monkeypatch):
+    # D1 (a): a winner commits and writes its cache while a waiter holds an older
+    # reading, and the clock is then set back below the winner's stamp. The waiter
+    # can't take that cache, so it commits its older view; the next refresh undoes it.
+    clock = Clock(10000.0)
+    monkeypatch.setattr(index_module, "time", clock)
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+
+    def read_then_lose_to_a_winner_then_step_back():
+        old = found.read()
+        clock.now = 20000.0
+        shutil.rmtree(found.root / "hq/mq/repos/engine")
+        refresh(found.paths, read=found.read)  # the winner: commits, writes its cache
+        clock.now = 15000.0  # set back below the winner's stamp
+        return old
+
+    late = refresh(found.paths, read=read_then_lose_to_a_winner_then_step_back)
+    assert late.rebuilt
+    assert late.index.hold("ex-engine-lead-427") is None  # the older view, committed
+    healed = refresh(found.paths, read=found.read)
+    hold = healed.index.hold("ex-engine-lead-427")
+    assert (hold.removed_at, hold.told) == (15000.0, ())  # re-made from the set-back clock
+    queued = pending(found)
+    engine = [
+        entry.change.kind for entry in queued.entries if entry.change.name == "ex-engine-lead-427"
+    ]
+    assert engine == ["added", "held", "added", "held"]
+    assert [entry.seq for entry in queued.entries] == list(range(1, queued.next))
+
+
+# D5 (b): an ack names the entry it read by its `at`, so a stale ack is refused.
+
+
+def test_entries_from_two_refreshes_carry_distinct_times(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read)
+    first, last = pending(found).entries[0], pending(found).entries[-1]
+    assert first.at < last.at  # `at` is each refresh's own clock reading
+
+
+def test_an_ack_from_before_a_lost_baseline_is_refused(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read, now=1000.0)
+    read = at_of(found, 1)
+    baseline_file(found).unlink()
+    shutil.rmtree(found.paths.cache)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read, now=2000.0)  # seqs start again at 1
+    regrown = pending(found)
+    assert [entry.seq for entry in regrown.entries] == [1]
+    with pytest.raises(index_module.StaleAck):  # a ValueError, as ack always raised
+        index_module.ack(found.paths, 1, read)
+    assert issubclass(index_module.StaleAck, ValueError)
+    with pytest.raises(index_module.StaleAck):  # past the last seq: stale, not a misuse
+        index_module.ack(found.paths, 3, read)
+    assert pending(found) == regrown
+
+
+def test_an_ack_from_before_a_reverted_baseline_is_refused(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read, now=1000.0)
+    older = baseline_file(found).read_bytes()
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read, now=2000.0)
+    read = at_of(found, 6)
+    baseline_file(found).write_bytes(older)  # power loss: the older copy comes back
+    shutil.rmtree(found.paths.cache)
+    refresh(found.paths, read=found.read, now=3000.0)  # seq 6 again, a new entry
+    regrown = pending(found)
+    assert regrown.entries[-1].seq == 6 and regrown.entries[-1].at == 3000.0
+    with pytest.raises(index_module.StaleAck):
+        index_module.ack(found.paths, 6, read)
+    assert pending(found) == regrown
+
+
+def test_an_ack_of_an_entry_the_limit_dropped_is_refused(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    read = at_of(found, 2)
+    monkeypatch.setattr(index_module, "OUTBOX_LIMIT", 3)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    refresh(found.paths, read=found.read)
+    assert [entry.seq for entry in pending(found).entries] == [4, 5, 6]
+    with pytest.raises(index_module.StaleAck):
+        index_module.ack(found.paths, 2, read)
+    assert pending(found).lost == 3  # re-read: it counts seq 1 and 2, already read, too
+
+
+def test_an_ack_refused_under_the_lock_commits_nothing(tree, monkeypatch):
+    # The baseline is lost and regrown between ack's first read and its lock.
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read, now=1000.0)
+    read = at_of(found, 3)
+    real = index_module._Files.locked
+    lost = []
+
+    def the_baseline_is_lost_first(self, wait):
+        if not lost:
+            lost.append(True)
+            baseline_file(found).unlink()
+            shutil.rmtree(found.paths.cache)
+            found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+            refresh(found.paths, read=found.read, now=2000.0)
+        return real(self, wait)
+
+    monkeypatch.setattr(index_module._Files, "locked", the_baseline_is_lost_first)
+    with pytest.raises(index_module.StaleAck):
+        index_module.ack(found.paths, 3, read)
+    assert changes_of(found) == [Change("manager", "t-qa", old="t-dev", new="t-lead")]
+
+
+def test_an_ack_at_or_below_acked_is_a_no_op_whatever_its_time(tree):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    assert index_module.ack(found.paths, 3, at_of(found, 3))
+    written = baseline_file(found).read_bytes()
+    assert index_module.ack(found.paths, 2, 12345.0)  # drops nothing, so nothing to refuse
+    assert baseline_file(found).read_bytes() == written
+
+
+# D2 (a): baseline.json is fsynced around its replace, and the cache folder before it.
+
+
+def sync_log(found, monkeypatch, fail=None):
+    """Record each fsync (by what it synced) and each replace, in order.
+
+    `fail` names a step that raises OSError instead: "file" or "state folder"."""
+    log = []
+    real_fsync, real_replace = os.fsync, os.replace
+    folders = {
+        "state folder": found.paths.state / "index",
+        "cache folder": found.paths.cache,
+    }
+
+    def what(descriptor):
+        stat = os.fstat(descriptor)
+        for name, folder in folders.items():
+            if folder.exists() and os.path.samestat(os.stat(folder), stat):
+                return name
+        return "file"
+
+    def fsync(descriptor):
+        step = what(descriptor)
+        if step == "cache folder":
+            step += " (cache gone)" if not (found.paths.cache / "index.json").exists() else ""
+        log.append(("fsync", step))
+        if fail is not None and step.startswith(fail):
+            raise OSError("fsync failed")
+        real_fsync(descriptor)
+
+    def replace(source, target):
+        log.append(("replace", Path(target).name))
+        real_replace(source, target)
+
+    monkeypatch.setattr(index_module.os, "fsync", fsync)
+    monkeypatch.setattr(index_module.os, "replace", replace)
+    return log
+
+
+def test_a_rebuild_syncs_the_cache_deletion_then_the_baseline_around_its_replace(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    log = sync_log(found, monkeypatch)
+    refresh(found.paths, read=found.read)
+    assert log[:4] == [
+        ("fsync", "cache folder (cache gone)"),
+        ("fsync", "file"),
+        ("replace", "baseline.json"),
+        ("fsync", "state folder"),
+    ]
+    assert [step for step in log[4:] if step[0] == "fsync"] == []  # snapshots, cache: none
+    assert log[-1] == ("replace", "index.json")
+
+
+def test_an_ack_syncs_the_baseline_around_its_replace(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    log = sync_log(found, monkeypatch)
+    index_module.ack(found.paths, 2, at_of(found, 2))
+    assert log == [("fsync", "file"), ("replace", "baseline.json"), ("fsync", "state folder")]
+
+
+def test_an_fsync_that_fails_before_the_replace_changes_nothing(tree, monkeypatch):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    written = baseline_file(found).read_bytes()
+    found.edit("hq/team", 'manager = "t-dev"', 'manager = "t-lead"')
+    sync_log(found, monkeypatch, fail="file")
+    with pytest.raises(IndexUnavailable, match="fsync failed"):
+        refresh(found.paths, read=found.read)
+    assert baseline_file(found).read_bytes() == written
+
+
+def test_a_folder_fsync_that_fails_after_the_replace_says_so_and_a_retry_is_a_no_op(
+    tree, monkeypatch
+):
+    found = tree("internal-reports")
+    refresh(found.paths, read=found.read)
+    at = at_of(found, 2)
+    sync_log(found, monkeypatch, fail="state folder")
+    with pytest.raises(IndexUnavailable, match="replaced"):
+        index_module.ack(found.paths, 2, at)
+    assert [entry.seq for entry in pending(found).entries] == [3, 4, 5]  # visible, unsynced
+    written = baseline_file(found).read_bytes()
+    assert index_module.ack(found.paths, 2, at)
+    assert baseline_file(found).read_bytes() == written
+
+
+# GRO-90 and D4 (a): the index reads none of its files through a symlink.
+
+
+def move_out(found, path):
+    """Move `path` outside the tree and leave a symlink to it in its place."""
+    target = found.root.parent / f"moved-{path.name}"
+    shutil.move(path, target)
+    os.symlink(target, path)
+    return target
+
+
+def test_a_symlinked_baseline_is_refused_and_left_as_it_is(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    target = move_out(found, baseline_file(found))
+    written = target.read_bytes()
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        pending(found)
+    shutil.rmtree(found.paths.cache)
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        refresh(found.paths, read=found.read)
+    assert baseline_file(found).is_symlink()
+    assert target.read_bytes() == written
+
+
+@pytest.mark.parametrize("name", ["holds.json", "published.json"])
+def test_a_symlinked_legacy_file_is_refused(tree, name):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    folder = legacy_state(found)
+    move_out(found, folder / name)
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        pending(found)
+
+
+def test_a_symlinked_state_folder_is_refused_on_read(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    move_out(found, found.paths.state / "index")
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        pending(found)
+
+
+def test_a_symlinked_last_good_folder_is_refused(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    target = move_out(found, found.paths.state / "index" / "last-good")
+    held = sorted(path.name for path in target.iterdir())
+    (found.paths.cache / "index.json").unlink()  # else the cache answers first
+    descriptor = os.open(found.paths.state / "index" / "lock", os.O_RDWR)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)  # a reader without the lock builds in memory
+    try:
+        with pytest.raises(IndexUnavailable, match="symlink"):
+            refresh(found.paths, read=found.read, lock_wait=0.1)
+    finally:
+        os.close(descriptor)
+    assert sorted(path.name for path in target.iterdir()) == held
+
+
+def test_a_symlinked_cache_is_never_served_and_is_replaced(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    cache = found.paths.cache / "index.json"
+    target = move_out(found, cache)  # a cache that matches the current answer
+    written = target.read_bytes()
+    assert refresh(found.paths, read=found.read).rebuilt
+    assert not cache.is_symlink() and cache.exists()
+    assert target.read_bytes() == written
+
+
+def test_a_symlinked_cache_folder_is_refused_and_left_as_it_is(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    target = move_out(found, found.paths.cache)  # its index.json matches the current answer
+    written = (target / "index.json").read_bytes()
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        refresh(found.paths, read=found.read)
+    assert (target / "index.json").read_bytes() == written
+
+
+def test_a_symlink_loop_in_the_state_folder_is_refused_on_reads(tree):
+    found = tree("org")
+    found.paths.state.mkdir(parents=True, exist_ok=True)
+    loop = found.paths.state / "index"
+    os.symlink(loop, loop)  # resolve() raises RuntimeError here on Python 3.11
+    with pytest.raises(IndexUnavailable, match="symlink"):
+        index_module.pending(found.paths)
+
+
+def test_a_symlinked_snapshot_is_skipped_and_replaced(tree):
+    found = tree("org")
+    refresh(found.paths, read=found.read)
+    snapshot = sorted((found.paths.state / "index" / "last-good").glob("*.json"))[0]
+    target = move_out(found, snapshot)
+    written = target.read_bytes()
+    (found.paths.cache / "index.json").unlink()
+    index = refresh(found.paths, read=found.read).index
+    assert index.manager("mq-pm") == "root-lead"
+    assert not snapshot.is_symlink()
+    assert target.read_bytes() == written

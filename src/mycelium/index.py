@@ -26,6 +26,7 @@ A validation failure never makes a name gone; a registered home that is gone,
 or holds no cluster.toml, does.
 """
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -50,7 +51,7 @@ LOCK_WAIT_SECONDS = 1.0
 FORMAT = 1  # of the cache and snapshot files, and of the legacy hold and published files
 BASELINE_FORMAT = 2  # of baseline.json: holds, published names and the outbox
 # The outbox drops its oldest entries past this, and says how many in `lost`.
-OUTBOX_LIMIT = 1000
+OUTBOX_LIMIT = 1000  # at least 1: `Outbox.appended` keeps the last OUTBOX_LIMIT
 CHANGE_KINDS = ("added", "held", "manager")
 
 HAND_EDITED = (
@@ -63,6 +64,10 @@ class IndexUnavailable(Exception):
     """The index's own files can't be used: damaged hold, published-name or
     outbox records, a folder that can't be made or written, or a symlink where
     mycelium's state or cache folder should be."""
+
+
+class StaleAck(ValueError):
+    """An ack of an entry the outbox no longer holds as the consumer read it."""
 
 
 @dataclass(frozen=True)
@@ -190,8 +195,7 @@ class Outbox:
         if not changes:
             return self
         added = tuple(Entry(self.next + i, at, change) for i, change in enumerate(changes))
-        # A limit of 0 keeps nothing, which a [-0:] slice would get wrong.
-        kept = (self.entries + added)[-OUTBOX_LIMIT:] if OUTBOX_LIMIT > 0 else ()
+        kept = (self.entries + added)[-OUTBOX_LIMIT:]
         return Outbox(kept, self.next + len(changes), self.acked)
 
 
@@ -288,25 +292,29 @@ def pending(paths: Paths) -> Outbox:
     """The changes rebuilds made that no consumer has acked, read without the lock.
 
     Delivery is at least once: a consumer that dies before it acks reads the same
-    entries again, so it keys what it does on `seq`. Raises IndexUnavailable."""
+    entries again, so it keys what it does on `(seq, at)`: a seq can come back after a
+    lost or restored baseline. Raises IndexUnavailable."""
     return _Files(paths).baseline().outbox
 
 
-def ack(paths: Paths, through: int, lock_wait: float = LOCK_WAIT_SECONDS) -> bool:
-    """Drop the outbox's entries up to and including seq `through`.
+def ack(paths: Paths, through: int, at: float, lock_wait: float = LOCK_WAIT_SECONDS) -> bool:
+    """Drop the outbox's entries up to and including seq `through`, whose `at` was read as `at`.
 
     Acking at or below what is already acked does nothing and returns True. It
     returns False, changing nothing, when the rebuild lock isn't taken within
-    `lock_wait`. Raises ValueError past the last seq given out, and
-    IndexUnavailable when the index's state can't be used."""
+    `lock_wait`. Raises StaleAck when the outbox no longer holds the entry the
+    consumer read at `through` (the baseline was lost or replaced since, or the
+    limit dropped it): the consumer reads `pending` again. Raises ValueError for
+    a seq that isn't a whole number, and IndexUnavailable when the index's state
+    can't be used."""
     files = _Files(paths)
-    if not _acks(files.baseline().outbox, through):
+    if not _acks(files.baseline().outbox, through, at):
         return True
     with files.locked(lock_wait) as held:
         if not held:
             return False
         state = files.baseline()  # a rebuild may have run since the first read
-        if not _acks(state.outbox, through):
+        if not _acks(state.outbox, through, at):
             return True
         entries = tuple(entry for entry in state.outbox.entries if entry.seq > through)
         outbox = Outbox(entries, state.outbox.next, through)
@@ -318,11 +326,21 @@ def ack(paths: Paths, through: int, lock_wait: float = LOCK_WAIT_SECONDS) -> boo
     return True
 
 
-def _acks(outbox: Outbox, through: int) -> bool:
-    """Whether acking `through` changes `outbox`; raises ValueError past its last seq."""
-    if not _is_int(through) or through > outbox.next - 1:
-        raise ValueError(f"seq {through!r} was never given out (the last is {outbox.next - 1})")
-    return through > outbox.acked
+def _acks(outbox: Outbox, through: int, at: float) -> bool:
+    """Whether acking `through` changes `outbox`.
+
+    The entry at `through` must be the one the consumer read: a seq is never
+    reused within one outbox, but a lost or older baseline gives seqs out again,
+    each with its own refresh's `at` (GRO-86, D5)."""
+    if not _is_int(through):
+        raise ValueError(f"seq {through!r} isn't a whole number")
+    if through <= outbox.acked:
+        return False
+    if not any(entry.seq == through and entry.at == at for entry in outbox.entries):
+        raise StaleAck(
+            f"the outbox no longer holds seq {through} as read at {at!r}; read pending again"
+        )
+    return True
 
 
 def _distinct(records: list[clusters.ClusterRecord]) -> list[clusters.ClusterRecord]:
@@ -654,12 +672,17 @@ class _Files:
 
     def cached(self, key, newer_than: float | None = None) -> Index | None:
         """The cached index, when it was built from this answer of the helper's,
-        or (with `newer_than`) from one read later than that time."""
+        or (with `newer_than`) from one read later than that time.
+
+        A stamp in the future means the clock was set back, so it orders nothing,
+        as in `_rebuild`'s commit guard (GRO-86). A symlinked cache file is a miss,
+        and a symlinked cache folder is refused."""
+        _check_canonical(self.cache.parent)
         data = _load(self.cache)
         if not isinstance(data, dict) or data.get("format") != FORMAT:
             return None
         later = newer_than is not None and _is_number(data.get("read_at"))
-        if data.get("key") != key and not (later and data["read_at"] > newer_than):
+        if data.get("key") != key and not (later and newer_than < data["read_at"] <= time.time()):
             return None
         try:
             slices = {name: Slice.from_json(item) for name, item in data["slices"].items()}
@@ -670,6 +693,9 @@ class _Files:
         return Index(slices, errors, self.baseline().holds)
 
     def snapshots(self) -> dict[str, dict[str, Any]]:
+        """The last-good snapshots. A symlinked one is skipped, and the rebuild
+        writes or removes it in place of the link (GRO-90)."""
+        _check_canonical(self.snapshot_dir)
         found = {}
         # glob reads an unreadable folder as empty, which would drop every fallback.
         try:
@@ -681,12 +707,14 @@ class _Files:
             raise IndexUnavailable(f"{self.snapshot_dir} can't be read: {error}") from None
         for path in paths:
             try:
-                text = path.read_text()
+                text = _read(path).decode()
             except FileNotFoundError:
-                continue  # gone since the glob, or a dangling link: nothing to keep
+                continue  # gone since the glob: nothing to keep
             except UnicodeDecodeError:
                 continue  # damaged: rebuilt from the clusters
-            except OSError as error:  # skipped, it would be deleted as unwanted
+            except OSError as error:  # unread, it would be deleted as unwanted
+                if error.errno == errno.ELOOP:
+                    continue  # a symlink, dangling or not: never followed
                 raise IndexUnavailable(f"{path} can't be read: {error}") from None
             try:
                 data = json.loads(text)
@@ -700,6 +728,7 @@ class _Files:
         """The holds, the published names and the outbox. A damaged file is
         reported, never read as empty: that would drop holds, let names leave
         without one, or lose changes no consumer has read."""
+        _check_canonical(self.state)
         text = self._bytes(self.baseline_file)
         if text is None:
             legacy = Baseline(self._legacy_holds(), self._legacy_published(), Outbox())
@@ -737,7 +766,7 @@ class _Files:
             "outbox": baseline.outbox.to_json(),
             "read_at": baseline.read_at,
         }
-        _write(self.baseline_file, data)
+        _write(self.baseline_file, data, durable=True)
 
     def drop_legacy(self) -> None:
         """Delete the pre-GRO-71 files once baseline.json is committed (OB8)."""
@@ -747,10 +776,14 @@ class _Files:
 
     def _bytes(self, path: Path) -> bytes | None:
         try:
-            return path.read_bytes()  # json decodes it, or calls it damaged
+            return _read(path)  # json decodes it, or calls it damaged
         except FileNotFoundError:
             return None
         except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise IndexUnavailable(
+                    f"{path} is a symlink; mycelium does not follow one"
+                ) from None
             raise IndexUnavailable(f"{path} can't be read: {error}") from None
 
     def _legacy_holds(self) -> dict[str, Hold]:
@@ -792,7 +825,8 @@ class _Files:
         entries in one replace; snapshots are written and the unwanted ones
         removed, only once the commit holds their names; the cache is written;
         and the legacy files go. A crash before the commit changes nothing, and
-        one after it leaves the changes in the outbox (a process crash: no fsync)."""
+        one after it leaves the changes in the outbox. The cache's deletion and
+        the commit are fsynced, so this order holds past an OS crash too (D2)."""
         for folder in (self.state, self.snapshot_dir, self.cache.parent):
             _make_dirs(folder)
             if not os.access(folder, os.W_OK | os.X_OK):
@@ -801,6 +835,7 @@ class _Files:
             with suppress(FileNotFoundError):
                 self.cache.unlink()
             if baseline != read or not self.baseline_file.exists():
+                _sync_folder(self.cache.parent)  # the deletion holds before the commit does
                 self.commit(baseline)
             wanted = {_snapshot_name(home) for home in kept}
             for home, data in kept.items():
@@ -895,22 +930,35 @@ def _snapshot_name(home: str) -> str:
 
 
 def _load(path: Path) -> Any:
+    """`path` as JSON, or None when it is missing, damaged or a symlink."""
     try:
-        return json.loads(path.read_text())
+        return json.loads(_read(path))
     except (OSError, ValueError):
         return None
 
 
-def _write(path: Path, data: Any) -> None:
+def _read(path: Path) -> bytes:
+    """`path`'s bytes, never through a symlink: a link raises OSError (ELOOP)."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as handle:
+        return handle.read()
+
+
+def _write(path: Path, data: Any, durable: bool = False) -> None:
     """Replace `path` whole: a reader sees the old file or the new one, never part.
 
     A non-finite number fails before the replace, so mycelium never writes one
-    (OB9), and the failure is reported as IndexUnavailable."""
+    (OB9), and the failure is reported as IndexUnavailable. `durable` fsyncs the
+    new file before the replace and its folder after (GRO-86, D2): a folder
+    fsync that fails is reported too, though the new file is already in place."""
     _make_dirs(path.parent)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "w") as handle:
             json.dump(data, handle, sort_keys=True, allow_nan=False)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         os.replace(temporary, path)
     except BaseException as error:
         with suppress(OSError):
@@ -918,6 +966,22 @@ def _write(path: Path, data: Any) -> None:
         if isinstance(error, ValueError):
             raise IndexUnavailable(f"{path} can't be written: {error}") from None
         raise
+    if durable:
+        try:
+            _sync_folder(path.parent)
+        except OSError as error:
+            raise IndexUnavailable(
+                f"{path} was replaced, but its folder can't be synced: {error}"
+            ) from None
+
+
+def _sync_folder(folder: Path) -> None:
+    """fsync a folder, so the names it holds survive an OS crash."""
+    descriptor = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _make_dirs(folder: Path) -> None:
@@ -926,13 +990,7 @@ def _make_dirs(folder: Path) -> None:
     Like the store, the index never follows a symlink below the XDG folder:
     one anywhere in the path, dangling or not, is refused before anything is
     created through it."""
-    existing = folder
-    while not os.path.lexists(existing):
-        existing = existing.parent
-    if existing.resolve() != existing or not existing.is_dir():
-        raise IndexUnavailable(
-            f"{folder} is not canonical (a symlink?); mycelium does not follow one"
-        )
+    existing = _check_canonical(folder)
     missing = []
     while folder != existing:
         missing.append(folder)
@@ -948,3 +1006,20 @@ def _make_dirs(folder: Path) -> None:
             new.chmod(0o700)
         except OSError as error:
             raise IndexUnavailable(f"{new} can't be made owner-only: {error}") from None
+
+
+def _check_canonical(folder: Path) -> Path:
+    """Refuse `folder` when a symlink lies anywhere in its path, dangling or not;
+    return the deepest part of it that exists. Reads check this as writes do."""
+    existing = folder
+    while not os.path.lexists(existing):
+        existing = existing.parent
+    try:
+        canonical = existing.resolve() == existing and existing.is_dir()
+    except (OSError, RuntimeError):  # Python 3.11 raises RuntimeError on a symlink loop
+        canonical = False
+    if not canonical:
+        raise IndexUnavailable(
+            f"{folder} is not canonical (a symlink?); mycelium does not follow one"
+        )
+    return existing
