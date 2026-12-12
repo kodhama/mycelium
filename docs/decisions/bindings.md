@@ -987,3 +987,50 @@ it is stored (`b42c83a8`).
     exemption refuses it. Once hub U5 prunes that row the exemption would
     admit it. No path reaches this before hub U5; it belongs with hub U5a's
     open item.
+
+## 2026-12-12 F4's lease under a pending claim (GRO-95)
+
+This entry amends the F4 bullet of the 2026-11-21 U3 entry, which stays as
+written above. Hub plan
+`areas/agent-comms/plans/2026-12-12-gro-95-pending-claim-lease.md`, at hq
+`65f6e78`. kodhama-pm ruled its open question, D1, on GRO-95 (`fad41e82`).
+
+- **The gap.** The U3 entry stored `lease_pid` only "while a live claim
+  carries that nonce", and said "With no live claim nothing is stored".
+  grove creates a claim pending and marks it live when the resumed session
+  adopts it, outside mycelium. A holder superseded in its own process by a
+  non-heir inside that window got no `lease_pid`, and nothing stored one
+  once the claim went live. An outsider at another pid then went current
+  and cleared the nonce, and the holder's `/resume` back stayed superseded.
+- **The rule that replaces U3's.** A holder superseded in its own process
+  stores its pid as `lease_pid` whenever a claim of this boot carries the
+  name's nonce, live or pending and unexpired. With no such claim nothing is
+  stored.
+- **One claim test for store, keep and hold (D1, wide).** The same test
+  decides whether `lease_pid` is stored at the supersede, kept at each later
+  decision, and holds the lease (KC5(b2)). These are the claims
+  `lease.in_force` already counts as a lease: a pending claim is in force
+  while unexpired, and the README already says so. Inside the pending
+  window, the holder's `/resume` back in `lease_pid`, and a `/clear` named
+  for the role there, are therefore current with the nonce, as under a live
+  claim. Outsiders were already provisional under a pending claim and stay
+  so; no session gains a new path to current. The narrow alternative,
+  storing under a pending claim but holding only under a live one, was
+  rejected: when the holder's `/resume` back lands in the window and the
+  claim then goes live for it, it would leave the holder superseded.
+- **Why store at the supersede.** It is the only moment mycelium knows the
+  holder's own pid. Deciding again at go-live would read the superseded
+  row's pid, which a resume elsewhere overwrites with the caller's, and
+  `lease_pid` never takes the caller's pid.
+- **When `lease_pid` is cleared.** As before, when a session becomes current
+  for the name or the holder moves; and once the claim stops carrying the
+  nonce: a pending claim expired unadopted, a claim replaced by another,
+  removed, unreadable or from an earlier boot. The claim changes outside
+  `bind`, so that clear still happens at the next decision for the name.
+- **Known limits, not changed here.** Whether the window opens at all
+  depends on mycelium's `adopt` running before grove's in the resumed
+  session; no such order is agreed with grove yet. grove's adopt of a
+  pending claim does not check the pane (grove `lease.mjs:397-405` at
+  `798fe9f`), so the holder may also take the claim live from another pid;
+  its bind there leaves it superseded, as the U3 entry rules for a holder
+  seen at another pid, until it adopts the nonce.
