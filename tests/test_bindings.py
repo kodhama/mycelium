@@ -2066,6 +2066,165 @@ def test_adopting_another_name_in_the_holders_pid_keeps_the_lease(world):
     assert world.bind(claude(3003, "s-c")).binding.state == "provisional"
 
 
+# GRO-95: F4's lease for a holder superseded while grove's claim is still pending. A
+# claim of this boot that carries N's nonce, live or pending and unexpired, stores,
+# keeps and holds lease_pid (D1 wide, kodhama-pm 12-12). "GRO-95 Rn" names the plan's
+# requirements, not the R-numbers above.
+
+OUTSIDER = claude(3003, "s-c")
+ORDERS = ["live first", "pending first"]
+
+
+def _holder_superseded_under_pending(world, order="pending first"):
+    """H (A) adopts n1 under a pending claim, then a fork T resumed into P supersedes H.
+    `live first`: grove marks the claim live for s-a before the supersede (F4's order);
+    `pending first`: after it (GRO-95's order)."""
+    world.bind(claude(4004, "s-t"), source="fork")
+    world.claim(nonce="n1")
+    world.bind(A, launch=N)
+    adopted = world.adopt(A, "n1").binding
+    assert (adopted.state, adopted.nonce) == ("current", "n1")
+    if order == "live first":
+        _live(world, "s-a")
+    done = world.bind(claude(P, "s-t"), source="resume")
+    assert [old.session_id for old in done.superseded] == ["s-a"]
+    if order == "pending first":
+        _live(world, "s-a")
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_gro95_the_record_keeps_holder_nonce_and_lease_pid_once_live(world, order):
+    # GRO-95 R2.
+    _holder_superseded_under_pending(world, order)
+    record = _record(world)
+    assert (record.holder, record.nonce, record.lease_pid) == (("claude", "s-a"), "n1", P)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_gro95_an_outsider_at_another_pid_stays_provisional_once_live(world, order):
+    # GRO-95 R2.
+    _holder_superseded_under_pending(world, order)
+    assert world.bind(OUTSIDER).binding.state == "provisional"
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_gro95_the_resume_back_in_the_lease_pid_is_heir_once_live(world, order):
+    # GRO-95 R2.
+    _holder_superseded_under_pending(world, order)
+    generation = _record(world).generation
+    found = world.bind(A, source="resume").binding
+    assert (found.state, found.nonce, found.generation) == ("current", "n1", generation + 1)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_gro95_a_resume_at_another_pid_stays_superseded_once_live(world, order):
+    # GRO-95 R2.
+    _holder_superseded_under_pending(world, order)
+    assert world.bind(claude(1500, "s-a"), source="resume").binding.state == "superseded"
+    assert _record(world).lease_pid == P
+    assert world.bind(OUTSIDER).binding.state == "provisional"
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_gro95_an_outsider_then_the_resume_back_leaves_the_holder_current(world, order):
+    # GRO-95 R2.
+    _holder_superseded_under_pending(world, order)
+    assert world.bind(OUTSIDER).binding.state == "provisional"
+    back = world.bind(A, source="resume").binding
+    assert (back.state, back.nonce) == ("current", "n1")
+    assert (_record(world).holder, _record(world).nonce) == (("claude", "s-a"), "n1")
+
+
+def _superseded_while_pending(world):
+    """GRO-95's order, stopped before grove marks the claim live."""
+    world.bind(claude(4004, "s-t"), source="fork")
+    world.claim(nonce="n1")
+    world.bind(A, launch=N)
+    world.adopt(A, "n1")
+    world.bind(claude(P, "s-t"), source="resume")
+
+
+def test_gro95_a_supersede_under_a_pending_claim_stores_lease_pid(world):
+    # GRO-95 R1: the store, inside the pending window.
+    _superseded_while_pending(world)
+    record = _record(world)
+    assert (record.holder, record.nonce, record.lease_pid) == (("claude", "s-a"), "n1", P)
+
+
+def test_gro95_an_outsider_stays_provisional_in_the_pending_window(world):
+    # GRO-95, the ruling's row: no new path to current; and the outsider's decision
+    # keeps lease_pid (KTD2).
+    _superseded_while_pending(world)
+    assert world.bind(OUTSIDER).binding.state == "provisional"
+    assert _record(world).lease_pid == P
+
+
+def test_gro95_the_resume_back_in_the_pending_window_is_heir(world):
+    # GRO-95 R4: the hold, inside the pending window.
+    _superseded_while_pending(world)
+    generation = _record(world).generation
+    back = world.bind(A, source="resume")
+    found = back.binding
+    assert (found.state, found.nonce, found.generation) == ("current", "n1", generation + 1)
+    assert [old.session_id for old in back.superseded] == ["s-t"]
+    assert _record(world).lease_pid is None
+
+
+def test_gro95_a_named_clear_in_the_pending_window_is_heir(world):
+    # GRO-95 R4.
+    _superseded_while_pending(world)
+    found = world.bind(claude(P, "s-c2"), source="clear").binding
+    assert (found.state, found.nonce) == ("current", "n1")
+
+
+def test_gro95_a_resume_at_another_pid_in_the_pending_window_stays_superseded(world):
+    # GRO-95 R5: lease_pid never takes the caller's pid.
+    _superseded_while_pending(world)
+    assert world.bind(claude(1500, "s-a"), source="resume").binding.state == "superseded"
+    assert _record(world).lease_pid == P
+
+
+def test_gro95_the_resume_back_while_pending_then_go_live_keeps_the_holder(world):
+    # GRO-95 R7: the order in which grove marks the claim live for the holder in P.
+    _superseded_while_pending(world)
+    assert world.bind(A, source="resume").binding.state == "current"
+    _live(world, "s-a")
+    assert world.resolve(A).state == "current"
+    assert world.bind(OUTSIDER).binding.state == "provisional"
+    assert (_record(world).holder, _record(world).nonce) == (("claude", "s-a"), "n1")
+
+
+def test_gro95_an_heirs_supersede_under_a_pending_claim_stores_nothing(world):
+    # GRO-95: an heir takes the holder, so no lease_pid is stored.
+    world.claim(nonce="n1")
+    world.bind(A, launch=N)
+    world.adopt(A, "n1")
+    found = world.bind(claude(P, "s-b"), source="clear").binding
+    assert (found.state, found.nonce) == ("current", "n1")
+    assert (_record(world).holder, _record(world).lease_pid) == (("claude", "s-b"), None)
+
+
+@pytest.mark.parametrize(
+    ("ends", "outsider"),
+    [
+        (lambda world: world.claim(nonce="n1", expires=expiring_at(world.now - 1)), "current"),
+        (lambda world: world.claim(nonce="n2"), "provisional"),  # the new claim's gate
+        (lambda world: lease.claim_path(world.homes, N).unlink(), "current"),
+        (lambda world: lease.claim_path(world.homes, N).write_text("not json"), "current"),
+        (lambda world: world.claim(nonce="n1", boot="boot-before"), "current"),
+    ],
+    ids=["expired", "replaced", "removed", "unreadable", "earlier boot"],
+)
+def test_gro95_a_pending_claims_lease_pid_clears_when_the_claim_ends(world, ends, outsider):
+    # GRO-95 R3: cleared at the next decision for N, as for a live claim.
+    _superseded_while_pending(world)
+    assert _record(world).lease_pid == P
+    ends(world)
+    assert world.bind(A, source="resume").binding.state == "superseded"
+    assert _record(world).lease_pid is None
+    assert world.bind(OUTSIDER).binding.state == outsider
+
+
 # KC7: a version-2 file is reset (U3's bump; still reset at every later version).
 
 _SCHEMA_2 = (

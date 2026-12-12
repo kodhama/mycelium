@@ -21,7 +21,8 @@ facts, U4c KC1) in one snapshot. The rules are in docs/decisions/bindings.md. In
 - **The lease** (U4c KC4, KC5): the name record holds the holder and its
   nonce. Under a live claim only the session it names, or the holder, keeps
   the lease in force; a holder superseded in its own process by a non-heir
-  keeps it through `lease_pid` while that pid runs.
+  keeps it through `lease_pid` while that pid runs and a claim, live or
+  pending, carries the nonce.
 - **Keep-out** (U4c KC3): each session's `sightings` of each name, which no
   rename or restart rewrites, keep it out of a name another session has held
   since it last held it or went provisional for it, or, after a reboot, since
@@ -234,8 +235,9 @@ class NameRecord:
     """The holder's lease nonce: set by adoption, kept by an heir, cleared when a session
     becomes current with no lease in force (I4)."""
     lease_pid: int | None = None
-    """The superseded holder's pid, while a live claim carries the nonce: the lease stays
-    in force while that pid runs (KC5(b2), F4)."""
+    """The superseded holder's pid, while a claim of this boot, live or pending and
+    unexpired, carries the nonce: the lease stays in force while that pid runs (KC5(b2),
+    F4, GRO-95)."""
     run: int = 0
     """The succession run (GRO-82): raised by every change of holder except process
     succession in the old holder's process, so a loss recorded at an older run is stale."""
@@ -742,11 +744,12 @@ class Bindings:
         self, record: NameRecord, holder: Binding, claim: lease.Claim, context: Context
     ) -> bool:
         """KC5(b2): the superseded holder's lease holds while its `lease_pid` runs and a
-        live claim of this boot carries the name's nonce. Nothing else is checked."""
+        claim of this boot, live or pending and unexpired, carries the name's nonce
+        (GRO-95). Nothing else is checked."""
         return (
             record.lease_pid is not None
             and holder.name in (record.name, None)
-            and _carries(claim, context.boot, record.nonce)
+            and _carries(claim, context.boot, record.nonce, context.now)
             and liveness(replace(holder, pid=record.lease_pid), context) != "dead"
         )
 
@@ -1027,27 +1030,27 @@ class Bindings:
 
     def _keep_lease(self, old: Binding, context: Context) -> None:
         """Step 5's holder rule (F4): a holder superseded by a session that is not its heir
-        stays the holder and keeps the nonce; while a live claim carries the nonce, its pid
-        becomes the name's `lease_pid`, which keeps the lease in force (KC5(b2)). A holder
-        that points at another name sets nothing (X6)."""
+        stays the holder and keeps the nonce; while a claim, live or pending and unexpired,
+        carries the nonce, its pid becomes the name's `lease_pid`, which keeps the lease in
+        force (KC5(b2), GRO-95). A holder that points at another name sets nothing (X6)."""
         if old.pid is None:
             return
         for record in self._held_by(old.key):
             if old.name not in (record.name, None):
                 continue
             claim = context.claim(record.name)
-            if _carries(claim, old.boot, record.nonce):
+            if _carries(claim, old.boot, record.nonce, context.now):
                 self._db.execute(
                     "UPDATE names SET lease_pid = ? WHERE name = ?", (old.pid, record.name)
                 )
 
     def _lapse(self, record: NameRecord, claim: lease.Claim, context: Context) -> NameRecord:
-        """Clear `lease_pid` once the claim it kept has ended: replaced, removed or
-        unreadable. The claim changes outside `bind`, so this runs at the next decision
-        for the name."""
+        """Clear `lease_pid` once the claim it kept has ended: expired unadopted, replaced,
+        removed, unreadable or from an earlier boot. The claim changes outside `bind`, so
+        this runs at the next decision for the name."""
         if record.lease_pid is None:
             return record
-        if _carries(claim, context.boot, record.nonce):
+        if _carries(claim, context.boot, record.nonce, context.now):
             return record
         self._db.execute("UPDATE names SET lease_pid = NULL WHERE name = ?", (record.name,))
         return replace(record, lease_pid=None)
@@ -1174,9 +1177,14 @@ class Bindings:
         return self._name(name).generation
 
 
-def _carries(claim: lease.Claim, boot: str | None, nonce: str | None) -> bool:
-    """Whether the claim is live, of this boot, and carries this nonce."""
-    return claim.state == "live" and claim.boot == boot and claim.nonce == nonce
+def _carries(claim: lease.Claim, boot: str | None, nonce: str | None, now: float) -> bool:
+    """Whether the claim is of this boot, carries this nonce, and is live or pending and
+    unexpired (GRO-95): the claims `lease.in_force` counts, before it asks who runs."""
+    if claim.boot != boot or claim.nonce != nonce:
+        return False
+    if claim.state == "pending":
+        return claim.expires is not None and claim.expires > now
+    return claim.state == "live"
 
 
 def _name_record(row: sqlite3.Row | tuple) -> NameRecord:
