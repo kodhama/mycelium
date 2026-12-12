@@ -1178,13 +1178,9 @@ class Bindings:
 
 
 def _carries(claim: lease.Claim, boot: str | None, nonce: str | None, now: float) -> bool:
-    """Whether the claim is of this boot, carries this nonce, and is live or pending and
-    unexpired (GRO-95): the claims `lease.in_force` counts, before it asks who runs."""
-    if claim.boot != boot or claim.nonce != nonce:
-        return False
-    if claim.state == "pending":
-        return claim.expires is not None and claim.expires > now
-    return claim.state == "live"
+    """Whether the claim carries this nonce and is one `lease.in_force` counts for this
+    boot before it asks who runs: live, or pending and unexpired (GRO-95)."""
+    return claim.nonce == nonce and lease.in_force(claim, boot, now, lambda _claim: True)
 
 
 def _name_record(row: sqlite3.Row | tuple) -> NameRecord:

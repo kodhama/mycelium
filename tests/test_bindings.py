@@ -2075,14 +2075,19 @@ OUTSIDER = claude(3003, "s-c")
 ORDERS = ["live first", "pending first"]
 
 
+def _adopted_under_pending(world):
+    """H (A) adopts n1 under a pending claim, with a fork T waiting at another pid."""
+    world.bind(claude(4004, "s-t"), source="fork")
+    world.claim(nonce="n1")
+    world.bind(A, launch=N)
+    return world.adopt(A, "n1").binding
+
+
 def _holder_superseded_under_pending(world, order="pending first"):
     """H (A) adopts n1 under a pending claim, then a fork T resumed into P supersedes H.
     `live first`: grove marks the claim live for s-a before the supersede (F4's order);
     `pending first`: after it (GRO-95's order)."""
-    world.bind(claude(4004, "s-t"), source="fork")
-    world.claim(nonce="n1")
-    world.bind(A, launch=N)
-    adopted = world.adopt(A, "n1").binding
+    adopted = _adopted_under_pending(world)
     assert (adopted.state, adopted.nonce) == ("current", "n1")
     if order == "live first":
         _live(world, "s-a")
@@ -2137,10 +2142,7 @@ def test_gro95_an_outsider_then_the_resume_back_leaves_the_holder_current(world,
 
 def _superseded_while_pending(world):
     """GRO-95's order, stopped before grove marks the claim live."""
-    world.bind(claude(4004, "s-t"), source="fork")
-    world.claim(nonce="n1")
-    world.bind(A, launch=N)
-    world.adopt(A, "n1")
+    _adopted_under_pending(world)
     world.bind(claude(P, "s-t"), source="resume")
 
 
