@@ -1011,10 +1011,11 @@ written above. Hub plan
   decision, and holds the lease (KC5(b2)). These are the claims
   `lease.in_force` already counts as a lease: a pending claim is in force
   while unexpired, and the README already says so. Inside the pending
-  window, the holder's `/resume` back in `lease_pid`, and a `/clear` named
-  for the role there, are therefore current with the nonce, as under a live
-  claim. Outsiders were already provisional under a pending claim and stay
-  so; no session gains a new path to current. The narrow alternative,
+  window, sessions in `lease_pid` succeed the holder as under a live claim:
+  its `/resume` back, and a `/clear` named for the role there, are current
+  with the nonce, as is any other session there that may succeed it (KC4).
+  Outsiders were already provisional under a pending claim and stay so; no
+  session at another pid gains a new path to current. The narrow alternative,
   storing under a pending claim but holding only under a live one, was
   rejected: when the holder's `/resume` back lands in the window and the
   claim then goes live for it, it would leave the holder superseded.
