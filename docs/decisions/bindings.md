@@ -1035,3 +1035,52 @@ written above. Hub plan
   `798fe9f`), so the holder may also take the claim live from another pid;
   its bind there leaves it superseded, as the U3 entry rules for a holder
   seen at another pid, until it adopts the nonce.
+
+## 2026-12-15 doc corrections (GRO-89)
+
+This entry corrects what three earlier entries say against the code at
+`b2a0899`, and says which rows one of them means. Each passage it names stays
+as written above. Hub plan
+`areas/agent-comms/plans/2026-12-15-gro-89-doc-claims.md`, at hq
+`9925da59`. The lead ruled its open question, D1, on GRO-89 (`6e310f62`).
+
+- **`whoami` after an in-place `/clear`** (the lead's pin in the 2026-11-10
+  lead rulings). The pin says that once the clear's hook has bound it,
+  `whoami` exits 0 with the next generation, and that the exit 1 lasts only
+  until the hook has run. That holds only when the hook binds the new session
+  current. `whoami` refuses every resolution that is not current (`_whoami`
+  reading `resolve_caller`). A clear with no launch name goes to
+  `_succeed_nameless` and stays unbound until a later SessionStart names it,
+  which may be only its next compaction or resume, or a `/clear` that starts
+  a named session in its place, since a rename between SessionStarts goes
+  unseen; `_supersede` has already superseded the old holder meanwhile, lease
+  or not, and with no lease in force another session can bind the name
+  current in that window.
+  A named clear under a lease it is not heir to is provisional (`_for_name`).
+  A nested one stays unbound by its origin, and a caller of unknown nesting
+  beside a current holder the walk verified stays unbound (`_for_name`'s
+  `may_supersede` check). Keep-out cannot apply, since a new session id has no
+  sighting. In each of these `whoami` keeps exiting 1 after the hook, and only
+  its stderr changes: "no binding for this session yet" gives way to the
+  decided reason.
+- **A superseded session's generation after a reboot.** The 2026-11-12
+  ruling "When nobody did, it keeps its own" is about a session restored as it
+  was, U4's restored pane, a current row. A superseded session restored after
+  a reboot takes the name's next generation whoever held the name since, as
+  the `/resume` back (G3) and F4's return do within one boot: `_for_name`
+  keeps a generation only for a row that is not superseded. Three paths reach
+  it with nobody else having held the name: A30's non-heir, a nameless
+  successor under a lease, and a nameless `/clear` with no lease in force,
+  the everyday case. The same goes for "in any state" in the 2026-11-10
+  binding entry ("keeps its generation while it is under the same name and
+  nobody has taken a newer one"): the ruling it cites covers a session
+  unbound or provisional. No test pins the three paths yet; the lead files
+  that follow-up.
+- **Which "row"** (the 2026-11-23 entry). In its Origins bullet, a session
+  first decided as neither "gets no row" means no `origins` row. In its
+  "First decision ever, for a pruned session" limit, "has no row" and "prunes
+  rows" mean bindings rows, and "keeps its existing row" means its `origins`
+  row, which is never pruned. Hub U5 may prune bindings rows only.
+- **Already right, not changed.** The 2026-11-23 sticky-states bullet lists
+  F4's return as KC6's third exception, and the 2026-11-10 liveness entry
+  counts an `unverified` binding as not dead. README.md now says both.

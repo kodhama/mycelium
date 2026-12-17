@@ -68,7 +68,8 @@ When an `XDG_*` variable is unset, empty or relative, mycelium uses
 its manager, reports, peers with their topics, interested parties and
 escalation routes. mycelium never parses a cluster file. It reads them
 through the cluster helper's `kodhama-cluster read --json`, once per
-decision, and rebuilds the index when any cluster's revision changes.
+decision, and rebuilds the index when any cluster's registration, status,
+reason or revision changes.
 
 - **The helper isn't released yet.** Until it is, the index reports the
   helper as unavailable, and the tests use a stand-in. The JSON shape it
@@ -170,19 +171,21 @@ it isn't.** The harness hooks bind it at every SessionStart. The rules are in
   restored after a reboot by a caller that is no longer nested.
 - **A resume or compaction keeps the session's binding**, even in a new
   process, as when herdr restores a pane: a current session stays current
-  with its generation and lease, and a superseded one stays superseded. Two
+  with its generation and lease, and a superseded one stays superseded. Three
   exceptions: a current session whose launch names now disagree is unbound,
-  and a `/resume` back to a session its own process left makes it current
-  again at a new generation. That is a session that lost the name to a
-  `/clear` or `/resume` in its own process, back in that process while the
-  name has passed only that way since and its holder runs there, current
-  under the name, even if
-  the session was resumed in another process in between.
+  and two returns make a superseded session current again at a new
+  generation. One is a `/resume` back to a session its own process left: a
+  session that lost the name to a `/clear` or `/resume` in its own process,
+  back in that process while the name has passed only that way since and its
+  holder runs there, current under the name, even if
+  the session was resumed in another process in between. The other is the
+  holder pushed aside in its own process without the nonce, back in that
+  process named for the role while its lease holds there.
 - **A superseded, kept-out, fork or nested session keeps its state at every
   SessionStart of the boot**, whatever its process or source, a new process
   started with source `startup` included, and under another herdr name too.
-  The exceptions: a kept-out session binds fresh under a new herdr name, and
-  the `/resume` back above.
+  The exceptions: a kept-out session binds fresh under a new herdr name, the
+  `/resume` back above, and the holder back under its lease above.
 - **A session unbound or provisional is decided again at its next
   SessionStart** (the lead's ruling on GRO-50, after KTD4). Under the same
   name, it keeps its generation if nobody else has held the name since, and
@@ -196,7 +199,8 @@ it isn't.** The harness hooks bind it at every SessionStart. The rules are in
   usual rules: a lease or a caller of unknown nesting can still hold it back,
   and a fork or nested session stays unbound.
   Otherwise a session restored after a reboot is current, at the name's next
-  generation if another session held the name after it, or its own if not.
+  generation if another session held the name after it or it was superseded,
+  or its own if neither.
   Once a session of the new boot holds the name, the others restored after
   it stay out, as above, for the rest of the boot, whatever process or name
   they move through. They stay out even if that holder then dies: they
@@ -242,9 +246,18 @@ can be adopted.
 A caller the walk can't resolve, or any caller before the bindings file
 exists, gets exit 1 from `whoami` and `adopt` before anything else is read.
 
-Right after an in-place `/clear`, `whoami` exits 1 until the clear's
-SessionStart hook has bound the new session id, then 0 with the next
-generation.
+Right after an in-place `/clear`, `whoami` exits 1, with "no binding for
+this session yet", until the clear's SessionStart hook has bound the new
+session id. It then exits 0 with the next generation only if the hook bound
+it current. A clear with no launch name stays unbound until a later
+SessionStart names it, and one that can't take the name, as under a lease it
+can't inherit, is provisional or unbound: both keep exiting 1, with the
+decided reason on stderr in place of "no binding for this session yet".
+No SessionStart fires when a launch name appears later, so a nameless clear
+can stay unbound until the session's next compaction or resume, or until a
+`/clear` starts a named session in its place. Lease or not, it has already
+superseded the old holder, so meanwhile the name has no current session
+unless, with no lease in force, another session binds it.
 
 **`mycelium directory` prints who is reachable**, as JSON:
 `{"names": [{"name", "declared", "deliverability", "harness", "generation",
@@ -253,6 +266,9 @@ binding's stored state, `current`, `provisional`, `superseded` or `unbound`,
 not its liveness: a dead current binding reads `current` beside `absent`.
 Deliverability is `live`, `absent`, `queue-only`, `held` or `gone`, computed
 from the clusters and the bindings each time. A name can be knocked only while live.
+Live means not known dead: a current binding of this boot counts while its
+process can't be checked (`unverified`), as when it has no pid or `ps` can't
+run, so `knock.can` can be true for a session nobody has seen running.
 
 - **A name declared in no cluster is live only with a live current
   binding**; a provisional one doesn't count. With no hold, it is gone 7
