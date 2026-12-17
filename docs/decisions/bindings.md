@@ -1051,9 +1051,11 @@ as written above. Hub plan
   current. `whoami` refuses every resolution that is not current (`_whoami`
   reading `resolve_caller`). A clear with no launch name goes to
   `_succeed_nameless` and stays unbound until a later SessionStart names it,
-  which may be only its next compaction, `/clear` or resume, since a rename
-  between SessionStarts goes unseen; with no lease in force, `_supersede` has
-  already superseded the old holder meanwhile.
+  which may be only its next compaction or resume, or a `/clear` that starts
+  a named session in its place, since a rename between SessionStarts goes
+  unseen; `_supersede` has already superseded the old holder meanwhile, lease
+  or not, and with no lease in force another session can bind the name
+  current in that window.
   A named clear under a lease it is not heir to is provisional (`_for_name`).
   A nested one stays unbound by its origin, and a caller of unknown nesting
   beside a current holder the walk verified stays unbound (`_for_name`'s

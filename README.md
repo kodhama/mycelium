@@ -254,9 +254,10 @@ SessionStart names it, and one that can't take the name, as under a lease it
 can't inherit, is provisional or unbound: both keep exiting 1, with the
 decided reason on stderr in place of "no binding for this session yet".
 No SessionStart fires when a launch name appears later, so a nameless clear
-can stay unbound until the session's next compaction, `/clear` or resume.
-With no lease in force it has already superseded the old holder, so
-meanwhile the name has no current session.
+can stay unbound until the session's next compaction or resume, or until a
+`/clear` starts a named session in its place. Lease or not, it has already
+superseded the old holder, so meanwhile the name has no current session
+unless, with no lease in force, another session binds it.
 
 **`mycelium directory` prints who is reachable**, as JSON:
 `{"names": [{"name", "declared", "deliverability", "harness", "generation",
