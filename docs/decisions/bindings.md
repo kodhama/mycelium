@@ -1050,7 +1050,10 @@ as written above. Hub plan
   until the hook has run. That holds only when the hook binds the new session
   current. `whoami` refuses every resolution that is not current (`_whoami`
   reading `resolve_caller`). A clear with no launch name goes to
-  `_succeed_nameless` and stays unbound until a later SessionStart names it.
+  `_succeed_nameless` and stays unbound until a later SessionStart names it,
+  which may be only its next compaction, `/clear` or resume, since a rename
+  between SessionStarts goes unseen; with no lease in force, `_supersede` has
+  already superseded the old holder meanwhile.
   A named clear under a lease it is not heir to is provisional (`_for_name`).
   A nested one stays unbound by its origin, and a caller of unknown nesting
   beside a current holder the walk verified stays unbound (`_for_name`'s
