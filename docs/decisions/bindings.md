@@ -1084,3 +1084,75 @@ as written above. Hub plan
 - **Already right, not changed.** The 2026-11-23 sticky-states bullet lists
   F4's return as KC6's third exception, and the 2026-11-10 liveness entry
   counts an `unverified` binding as not dead. README.md now says both.
+
+## 2026-12-18 GRO-82 entry corrections (GRO-96)
+
+This entry corrects what the 2026-12-03 GRO-82 entry says against the code at
+`1525518`. Each passage it names stays as written above. Hub plan
+`areas/agent-comms/plans/2026-12-18-gro-96-gro-82-residuals.md`, at hq
+`7f613fac`. The lead ruled its open question, D3, on GRO-96: both outcome
+changes in the D3 bullet are GRO-82 behaviour. The tests named are in
+`tests/test_bindings.py`.
+
+- **Which N1 and N2** (the entry's opening, `:895-897`). It says earlier
+  entries, "the U4 entry's own "(A118, N2)" included, use N1 and N2 for
+  other things". That holds for "(N1)" in the U4c U2 entry (`:584`) and for
+  "(A118, N2)" in the U4c U3 and U4c U4 entries (`:721`, `:818`). It does not
+  hold for the U4c U4 entry's "(N2 below)" (`:779`): that is this N2, the
+  known limit "The `/resume` back is judged by the row's last pid" (`:882`),
+  which GRO-82 closed.
+- **The caller's pid** (the rule, `:902-905`). "In its own process" and "in
+  the caller's process" are one pid: the caller runs in the pid where the
+  session lost the name. The exemption compares the sighting's `lost_pid`,
+  and the holder's pid, with the caller's (`src/mycelium/bindings.py:906`,
+  `:915`), so a predecessor that follows its successor into another pid stays
+  out (`test_a_predecessor_following_its_successor_into_another_pid_stays_out`).
+  The pids the session ran in between still don't matter (N2).
+- **A run that has ended** (the rule's "Nothing else exempts a session",
+  `:907-911`, and the outcomes bullet, `:953-963`). The rule leaves out hub
+  plan R2's "not one whose succession run has ended"
+  (`areas/agent-comms/plans/2026-12-03-gro-82-kept-out-resume.md:71-73`, at
+  hq `REV-PENDING`). The code applies it: the sighting's `lost_run` must equal
+  the name's run (`bindings.py:906`), and the run rises at every change of
+  holder the stored-facts bullet lists (`:926-932`), by `_hand_over`'s guards
+  (`bindings.py:864-869`). The outcomes bullet names only the adopting
+  successor as a run that ends. After A loses N to C by `/clear` in P, two
+  more paths now keep A's `/resume` back in P out, where at `3b55682` it was
+  current: an outsider takes N in another pid and is then resumed into P
+  (`test_a_predecessor_whose_successor_lost_the_name_to_an_outsider_stays_out`),
+  and C is resumed into another pid and a fresh session then takes N in P
+  (`test_a_predecessor_whose_pid_a_fresh_session_took_the_name_in_stays_out`).
+- **Kept out elsewhere in between** (the rule's N1 kept-out exclusion,
+  `:907-909`). It needs a qualifier. A session that lost the name by process
+  succession in the run that still holds it is exempt back in that pid, even
+  if it was kept out and superseded in another process in between: the
+  kept-out return (`bindings.py:670-674`) never calls `_sight`, so the loss
+  stays recorded
+  (`test_a_predecessor_kept_out_elsewhere_in_between_is_still_the_resume_back`).
+  At `3b55682` that path stayed out, since the detour moved the row's pid
+  (N2).
+- **A fresh take after keep-out** (the stored-facts bullet, `:931`). It
+  raises the run only in another pid. In the holder's pid it is process
+  succession, so the run is kept and the holder records the loss
+  (`bindings.py:867`;
+  `test_a_fresh_take_after_keep_out_keeps_the_run_only_in_the_holders_pid`).
+- **A predecessor with no row under the name** (the known limit,
+  `:984-989`). The limit means a predecessor whose bindings row does not
+  point at the name: one that renamed itself away after it lost the name, or
+  a nameless `/clear`'s session that became the holder (KC4). While that row
+  stands, its named `/resume` back is not current, by one of two paths. A row
+  left superseded under another name or none stays superseded through
+  `_continues`, since `_held_in_process` reads the row's own name, and the
+  exemption is never asked
+  (`test_a_nameless_successors_named_resume_back_stays_superseded_while_its_row_stands`),
+  except through a pid reused within the boot, the known reused-pid limit,
+  where the exemption refuses a row not under the name
+  (`test_a_predecessor_under_another_name_stays_out_through_a_reused_pid`). A
+  predecessor that renamed itself away did so where N's holder ran, and
+  superseded that holder there; its first named `/resume` is unbound by
+  `reconfirm`, and its second reaches the exemption, which refuses it
+  (`test_a_predecessor_that_renamed_itself_away_is_not_the_resume_back`). A
+  holder whose row stayed under the name, one resumed with no launch name
+  included, is A21's `/resume` back while its row stands, as before GRO-82
+  (`test_a_superseded_holder_resumed_nameless_keeps_its_resume_back`,
+  `test_a_current_holder_resumed_nameless_with_no_lease_keeps_its_resume_back`).
